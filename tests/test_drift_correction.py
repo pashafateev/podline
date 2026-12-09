@@ -1038,3 +1038,131 @@ def test_plan_drift_correction_works_when_track_lengths_are_equal(
     assert plan.diagnosis.lost_seconds == pytest.approx(-1.0)  # gained a second
     assert plan.target_duration_seconds == pytest.approx(999.0)
     assert plan.stretch_ratio == pytest.approx(0.999)
+
+
+# ---- Third review follow-ups ----
+
+
+def test_offset_plan_resets_stale_offsets_on_zero_offset_tracks(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path,
+        runtime_paths,
+        session_factory,
+        artifact_registrar,
+        tracks=[
+            ("host1", "Tr1.webm", 1000.0, "host"),
+            ("guest1", "Tr2.webm", 1000.0, "guest-a"),
+            ("guest2", "Tr3.webm", 999.0, "guest-b"),
+        ],
+        created_at_offsets=[0.0, 0.0, 1.0],
+    )
+    client = FakeAuphonicClient()
+    client.tracks[0]["offset"] = 1.5  # e.g. it was a late track before a correction
+    client.tracks[1]["offset"] = 0.7
+
+    plan = plan_session_auphonic_offset(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        client=client,
+        cozytrack_client=cozytrack,
+    )
+
+    assert [(t.track_id, t.offset_seconds) for t in plan.targets] == [
+        ("Host", 0.0),
+        ("Remote 1", 0.0),
+        ("Remote 2", pytest.approx(1.0)),
+    ]
+    assert plan.aligned_assets == []
+
+
+def test_apply_refuses_when_measured_render_would_break_final_plan(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    moto_s3,
+    tmp_path,
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path,
+        runtime_paths,
+        session_factory,
+        artifact_registrar,
+        tracks=[
+            ("host1", "Tr1.webm", 1000.000, "host"),
+            ("guest1", "Tr2.webm", 998.510, "guest-a"),  # 0.490 s off: just inside
+            ("guest2", "Tr3.webm", 998.500, "guest-b"),
+        ],
+        created_at_offsets=[0.0, 1.0, 0.010],
+    )
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+    assert plan.target_duration_seconds == pytest.approx(999.990)
+    corrected = tmp_path / plan.corrected_filename
+    corrected.write_bytes(b"stretched audio")
+    client = FakeAuphonicClient()
+
+    # 1000.020 s passes the ±0.05 s render check but becomes the new reference,
+    # which pushes Tr2 to 0.520 s off.
+    with pytest.raises(AuphonicError, match=r"would still be outside.*Tr2\.webm off by \+0\.520s"):
+        apply_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            plan=plan,
+            corrected_path=corrected,
+            client=client,
+            cozytrack_client=cozytrack,
+            duration_probe=lambda path: 1000.020,
+        )
+    assert client.attachments == []
+    assert client.offset_updates == []
+    assert get_media_artifact(
+        runtime_paths.db_file, session.session_uid, kind="raw_track_corrected", role="guest2"
+    ) is None
+
+
+def test_choose_check_windows_uses_eligible_runner_up_in_a_bin() -> None:
+    frames_per_second = 20
+    total = 600 * frames_per_second
+    target = [False] * total
+    other = [False] * total
+
+    def talk(track, start_s, end_s):
+        for i in range(start_s * frames_per_second, end_s * frames_per_second):
+            track[i] = True
+
+    for t in range(10, 40, 2):  # busiest exchange, but before the earliest start
+        talk(target, t, t + 1)
+        talk(other, t + 1, t + 2)
+    for t in range(200, 230, 6):  # weaker exchange, eligible
+        talk(target, t, t + 3)
+        talk(other, t + 3, t + 6)
+
+    windows = choose_check_windows(
+        target_activity=target,
+        other_activity=[other],
+        frames_per_second=frames_per_second,
+        window_seconds=30,
+        bins=1,
+        earliest_start_seconds=60,
+        latest_start_seconds=570,
+    )
+
+    assert len(windows) == 1
+    assert 180 <= windows[0] <= 210

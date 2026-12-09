@@ -1899,16 +1899,21 @@ def plan_session_auphonic_offset(
     # Cozytrack starts each track's recorder sequentially and stops them all
     # together, so every shorter track — additional host-local channels
     # included — started late by exactly its duration shortfall against the
-    # reference. Only the reference stays at zero.
+    # reference. Only the reference stays at zero. A track that should sit at
+    # zero but still carries an offset from an earlier plan (e.g. a drift
+    # correction made it the new reference) is reset to zero.
     for item in asset_durations:
         if item is reference:
-            continue
-        offset_decimal = Decimal(str(reference.duration_seconds)) - Decimal(
-            str(item.duration_seconds)
-        )
+            offset_decimal = Decimal(0)
+        else:
+            offset_decimal = Decimal(str(reference.duration_seconds)) - Decimal(
+                str(item.duration_seconds)
+            )
         if offset_decimal == 0:
-            aligned_assets.append(item.asset)
-            continue
+            if not _has_stale_offset(inspected_tracks, item.asset):
+                if item is not reference:
+                    aligned_assets.append(item.asset)
+                continue
         target_track = _find_multi_input_track_for_asset(
             inspected_tracks, item.asset
         )
@@ -2275,6 +2280,24 @@ def _find_multi_input_track_for_asset(
     raise AuphonicError(
         f"Ambiguous Auphonic track match for {asset.filename}; inspected tracks: {inspected}"
     )
+
+
+def _has_stale_offset(
+    multi_input_files: List[Dict], asset: MediaArtifactRecord
+) -> bool:
+    """True when this asset's Auphonic slot carries a nonzero offset."""
+    target_basename = asset.filename.lower()
+    matches = [
+        track
+        for track in multi_input_files
+        if _input_file_basename(track.get("input_file")).lower() == target_basename
+    ]
+    if len(matches) != 1:
+        return False
+    try:
+        return float(matches[0].get("offset") or 0) != 0
+    except (TypeError, ValueError):
+        return False
 
 
 def _find_multi_input_track_by_id(

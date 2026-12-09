@@ -18,7 +18,7 @@ The stretch is a uniform resample. It is right when the time was lost evenly
 correction is never automatic and comes with listening clips.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -334,17 +334,15 @@ def preview_drift_correction(
     ]
     earliest = max(plan.start_offset_seconds, *(offset for _p, offset in other_paths))
     timeline_end = plan.reference.duration_seconds
-    starts = [
-        start
-        for start in choose_check_windows(
-            target_activity=target_activity,
-            other_activity=other_activity,
-            frames_per_second=FRAMES_PER_SECOND,
-            window_seconds=CHECK_CLIP_SECONDS,
-            bins=CHECK_CLIP_BINS,
-        )
-        if start >= earliest and start + CHECK_CLIP_SECONDS <= timeline_end
-    ]
+    starts = choose_check_windows(
+        target_activity=target_activity,
+        other_activity=other_activity,
+        frames_per_second=FRAMES_PER_SECOND,
+        window_seconds=CHECK_CLIP_SECONDS,
+        bins=CHECK_CLIP_BINS,
+        earliest_start_seconds=earliest,
+        latest_start_seconds=timeline_end - CHECK_CLIP_SECONDS,
+    )
 
     clips = []
     for start in starts:
@@ -448,6 +446,19 @@ def apply_drift_corrections(
             )
         staged.append((plan, corrected_path, duration, track_id))
 
+    _require_projected_timing_in_tolerance(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=db_file,
+        session=session,
+        measured={
+            plan.diagnosis.asset.role: (corrected_path.name, duration)
+            for plan, corrected_path, duration, _track_id in staged
+        },
+        cozytrack_client=cozytrack_client,
+        duration_probe=duration_probe,
+    )
+
     uploaded = []
     for plan, corrected_path, duration, track_id in staged:
         sha256 = sha256_of_file(corrected_path)
@@ -527,6 +538,61 @@ def apply_drift_corrections(
         track_ids=[item[3] for item in uploaded],
         offset_result=offset_result,
     )
+
+
+def _require_projected_timing_in_tolerance(
+    *,
+    config: AppConfig,
+    runtime_paths: RuntimePaths,
+    db_file: str,
+    session: SessionRecord,
+    measured: Dict[str, Tuple[str, float]],
+    cozytrack_client: Optional[CozytrackClientProtocol],
+    duration_probe: DurationProbe,
+) -> None:
+    """Re-plan with the rendered files' measured lengths before changing
+    anything. A render a few ms long can become the new reference and shift
+    every other track's expected length, so the final plan is checked
+    against the same tolerance the offset command will apply."""
+    timing = load_offset_timing(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=db_file,
+        session=session,
+        cozytrack_client=cozytrack_client,
+        duration_probe=duration_probe,
+        require_start_times=True,
+    )
+    projected = []
+    for item in timing.asset_durations:
+        if item.asset.role in measured:
+            filename, duration = measured[item.asset.role]
+            asset = dataclass_replace(
+                item.asset, filename=filename, duration_seconds=duration
+            )
+            projected.append(AuphonicAssetDuration(asset=asset, duration_seconds=duration))
+        else:
+            projected.append(item)
+    reference = max(projected, key=lambda item: item.duration_seconds)
+    flagged = [
+        diagnosis
+        for diagnosis in diagnose_offset_timing(
+            asset_durations=projected,
+            reference=reference,
+            created_at_by_source_id=timing.created_at_by_source_id,
+        )
+        if diagnosis.flagged
+    ]
+    if flagged:
+        details = "; ".join(
+            f"{d.asset.filename} off by {d.lost_seconds:+.3f}s" for d in flagged
+        )
+        raise AuphonicError(
+            f"With the corrected tracks measured as rendered, offsets against "
+            f"{reference.asset.filename} would still be outside the "
+            f"{_OFFSET_CREATED_AT_TOLERANCE_SECONDS:.3f}s tolerance ({details}). "
+            "Nothing was uploaded or changed. Fix the remaining tracks by hand."
+        )
 
 
 def _require_all_drifting_tracks(
@@ -660,6 +726,8 @@ def choose_check_windows(
     bins: int = CHECK_CLIP_BINS,
     step_seconds: int = 5,
     min_speech_share: float = 0.10,
+    earliest_start_seconds: float = 0.0,
+    latest_start_seconds: Optional[float] = None,
 ) -> List[float]:
     """Pick one window per stretch of the timeline where the target and the
     others trade turns or overlap: the moments where a timing error is
@@ -676,6 +744,15 @@ def choose_check_windows(
     bin_frames = total / bins
     best: Dict[int, tuple] = {}
     for start in range(0, total - window + 1, step):
+        # Bounds apply before scoring, so an out-of-range window can't take a
+        # bin away from a valid runner-up.
+        if start < earliest_start_seconds * frames_per_second:
+            continue
+        if (
+            latest_start_seconds is not None
+            and start > latest_start_seconds * frames_per_second
+        ):
+            continue
         target = target_activity[start:start + window]
         other = others[start:start + window]
         if (
