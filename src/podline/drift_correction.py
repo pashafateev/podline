@@ -497,14 +497,17 @@ def apply_drift_corrections(
     # using it, so the two never silently disagree about which audio is live.
     attached = inspect_production(config, production_id, client=client)
     attached_tracks = attached.get("multi_input_files") or []
-    for _plan, corrected_path, _duration, track_id, _sha, _key, _uri in uploaded:
+    for _plan, corrected_path, _duration, track_id, _sha, key, _uri in uploaded:
         track = _find_multi_input_track_by_id(attached_tracks, track_id)
-        stored = _input_file_basename((track or {}).get("input_file"))
-        if stored.lower() != corrected_path.name.lower():
+        stored = str((track or {}).get("input_file") or "").strip()
+        # The key embeds the content hash, so this also catches an earlier
+        # render of the same filename left attached by an interrupted run.
+        if stored != key:
             raise AuphonicError(
-                f"Auphonic track {track_id} still lists {stored or 'no input'} "
-                f"after attaching {corrected_path.name}; nothing was recorded "
-                "in Podline. Re-run the same command to retry."
+                f"Auphonic track {track_id} still lists "
+                f"{_input_file_basename(stored) or 'no input'} ({stored or 'none'}) "
+                f"after attaching {key}; nothing was recorded in Podline. "
+                "Re-run the same command to retry."
             )
 
     # One transaction: either every corrected track becomes active in Podline

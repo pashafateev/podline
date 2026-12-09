@@ -1405,3 +1405,58 @@ def test_apply_verifies_auphonic_stored_the_corrected_input(
     assert get_media_artifact(
         runtime_paths.db_file, session.session_uid, kind="raw_track_corrected", role="guest2"
     ) is None
+
+
+class AttachKeepsEarlierRenderClient(FakeAuphonicClient):
+    """Keeps an earlier render with the same filename but another hash."""
+
+    def attach_service_input(self, production_id, track_id, service_id, input_key):
+        self.attachments.append((production_id, track_id, service_id, input_key))
+        for track in self.tracks:
+            if track["id"] == track_id:
+                track["input_file"] = (
+                    "sessions/sd-drift/raw_track_corrected/earlierhash/Tr3_drift_corrected.flac"
+                )
+        return {"status_code": 200, "data": {}}
+
+
+def test_apply_rejects_same_filename_with_different_content_hash(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    moto_s3,
+    tmp_path,
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+    corrected = tmp_path / plan.corrected_filename
+    corrected.write_bytes(b"new render")
+    client = AttachKeepsEarlierRenderClient()
+
+    with pytest.raises(AuphonicError, match="earlierhash"):
+        apply_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            plan=plan,
+            corrected_path=corrected,
+            client=client,
+            cozytrack_client=cozytrack,
+            duration_probe=lambda path: 4626.522,
+        )
+    assert get_media_artifact(
+        runtime_paths.db_file, session.session_uid, kind="raw_track_corrected", role="guest2"
+    ) is None
