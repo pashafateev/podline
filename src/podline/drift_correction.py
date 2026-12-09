@@ -56,7 +56,7 @@ from podline.models import (
     SessionRecord,
 )
 from podline.repository import register_media_artifacts_with_events
-from podline.storage import MediaStorage, StorageError, sha256_of_file
+from podline.storage import MediaStorage, StorageError, redact_url, sha256_of_file
 
 # Real clock drift is a few hundred ppm at most (the Safari case was ~524 ppm).
 # Anything far larger is a different failure that a stretch would only hide.
@@ -505,7 +505,8 @@ def apply_drift_corrections(
         if stored != key:
             raise AuphonicError(
                 f"Auphonic track {track_id} still lists "
-                f"{_input_file_basename(stored) or 'no input'} ({stored or 'none'}) "
+                f"{_input_file_basename(stored) or 'no input'} "
+                f"({redact_url(stored) if stored else 'none'}) "
                 f"after attaching {key}; nothing was recorded in Podline. "
                 "Re-run the same command to retry."
             )

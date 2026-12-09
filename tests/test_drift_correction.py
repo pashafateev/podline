@@ -1460,3 +1460,49 @@ def test_apply_rejects_same_filename_with_different_content_hash(
     assert get_media_artifact(
         runtime_paths.db_file, session.session_uid, kind="raw_track_corrected", role="guest2"
     ) is None
+
+
+def test_attach_readback_error_redacts_signed_urls(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    moto_s3,
+    tmp_path,
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+    corrected = tmp_path / plan.corrected_filename
+    corrected.write_bytes(b"stretched audio")
+    client = AttachIgnoredClient()
+    client.tracks[2]["input_file"] = (
+        "https://bucket.s3.amazonaws.com/Tr3.webm?X-Amz-Signature=secret123&X-Amz-Credential=key456"
+    )
+
+    with pytest.raises(AuphonicError) as excinfo:
+        apply_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            plan=plan,
+            corrected_path=corrected,
+            client=client,
+            cozytrack_client=cozytrack,
+            duration_probe=lambda path: 4626.522,
+        )
+
+    message = str(excinfo.value)
+    assert "still lists Tr3.webm" in message
+    assert "secret123" not in message and "key456" not in message
