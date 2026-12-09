@@ -174,6 +174,19 @@ def plan_drift_correction(
             f"{_OFFSET_CREATED_AT_TOLERANCE_SECONDS:.3f}s tolerance (off by "
             f"{diagnosis.lost_seconds:+.3f}s); no drift correction needed."
         )
+    if diagnosis.created_at_offset_seconds < 0:
+        # Everyone stops together, so the track that started first should be
+        # the longest. One that started earlier yet is shorter than the
+        # reference more likely means the reference gained time (fast clock);
+        # stretching this track would then "fix" the healthy audio.
+        raise AuphonicError(
+            f"{target.asset.filename} started "
+            f"{abs(diagnosis.created_at_offset_seconds):.3f}s before the reference "
+            f"{timing.reference.asset.filename} yet is shorter. The reference "
+            f"may have gained time (its clock ran fast), in which case "
+            f"stretching {target.asset.filename} would be wrong. Correct this "
+            "session by hand."
+        )
     if abs(diagnosis.ppm) > MAX_DRIFT_PPM:
         raise AuphonicError(
             f"{target.asset.filename} is off by {diagnosis.lost_seconds:+.3f}s "

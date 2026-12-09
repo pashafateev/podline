@@ -1506,3 +1506,34 @@ def test_attach_readback_error_redacts_signed_urls(
     message = str(excinfo.value)
     assert "still lists Tr3.webm" in message
     assert "secret123" not in message and "key456" not in message
+
+
+# ---- Eighth review follow-up ----
+
+
+def test_plan_refuses_when_reference_likely_gained_time(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path,
+        runtime_paths,
+        session_factory,
+        artifact_registrar,
+        tracks=[
+            ("host1", "Tr1.webm", 3600.0, "host"),       # healthy, started first
+            ("guest1", "Tr2.webm", 3600.8, "guest-a"),   # started 0.3 s later, gained 1.1 s
+        ],
+        created_at_offsets=[0.0, 0.3],
+    )
+
+    with pytest.raises(AuphonicError, match=r"started 0\.300s before the reference Tr2\.webm.*gained time"):
+        plan_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            filename="Tr1.webm",
+            cozytrack_client=cozytrack,
+        )
