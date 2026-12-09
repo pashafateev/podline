@@ -21,6 +21,8 @@ from podline.auphonic import (
 from podline.cozytrack.client import CozytrackSession, CozytrackTrack
 from podline.drift_correction import (
     apply_drift_correction,
+    apply_drift_corrections,
+    stretch_filter,
     choose_check_windows,
     parse_rms_levels,
     plan_drift_correction,
@@ -469,6 +471,8 @@ def test_apply_drift_correction_uploads_attaches_and_sets_offsets(
         ("Remote 2", pytest.approx(2.217)),
     ]
     assert result.offset_result.applied is True
+    assert [r.filename for r in result.records] == ["Tr3_drift_corrected.flac"]
+    assert result.track_ids == ["Remote 2"]
 
     with connect(runtime_paths.db_file) as connection:
         details = [
@@ -574,3 +578,263 @@ def test_choose_check_windows_prefers_exchanges_with_target_across_timeline() ->
     assert len(windows) == 2
     assert 110 <= windows[0] <= 130
     assert 470 <= windows[1] <= 490
+
+
+# ---- Review follow-ups ----
+
+
+def test_offset_check_rejects_start_time_at_reference_end(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path,
+        runtime_paths,
+        session_factory,
+        artifact_registrar,
+        tracks=[
+            ("host1", "Tr1.webm", 10.0, "host"),
+            ("guest1", "Tr2.webm", 9.9, "guest-a"),
+            ("guest2", "Tr3.webm", 9.0, "guest-b"),
+        ],
+        created_at_offsets=[0.0, 0.1, 10.0],
+    )
+
+    with pytest.raises(AuphonicError, match="inconsistent with the audio"):
+        plan_session_auphonic_offset(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            client=FakeAuphonicClient(),
+            cozytrack_client=cozytrack,
+        )
+
+
+def test_stretch_filter_keeps_long_takes_within_tolerance() -> None:
+    # 48000 / ratio = 47999.5 Hz: the worst case for whole-number rounding at
+    # the source rate (~10 ppm, ~75 ms over two hours).
+    ratio = 48000 / 47999.5
+    audio_filter, achieved = stretch_filter(48000, ratio)
+
+    two_hours = 7200.0
+    assert abs(two_hours * achieved - two_hours * ratio) < 0.02
+    assert "asetrate=" in audio_filter
+    relabelled = audio_filter.split("asetrate=")[1].split(",")[0]
+    assert relabelled.isdigit()
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe required",
+)
+def test_render_hits_fractional_target_rate_precisely(tmp_path) -> None:
+    source = tmp_path / "tone.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi",
+            "-i", "sine=frequency=440:sample_rate=48000:duration=300",
+            str(source),
+        ],
+        check=True,
+    )
+    ratio = 48000 / 47999.5  # rounding at 48 kHz would be ~3.1 ms off here
+    destination = tmp_path / "tone_drift_corrected.flac"
+
+    render_drift_corrected_track(source, destination, stretch_ratio=ratio)
+
+    samples = int(
+        json.loads(
+            subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-show_entries", "stream=duration_ts",
+                    "-of", "json", str(destination),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )["streams"][0]["duration_ts"]
+    )
+    assert abs(samples / 48000 - 300 * ratio) < 0.001
+
+
+class AttachFailsOnceClient(FakeAuphonicClient):
+    def __init__(self, *, repoint_before_failing: bool) -> None:
+        super().__init__()
+        self.repoint_before_failing = repoint_before_failing
+        self.failed = False
+
+    def attach_service_input(self, production_id, track_id, service_id, input_key):
+        if not self.failed:
+            self.failed = True
+            if self.repoint_before_failing:
+                super().attach_service_input(production_id, track_id, service_id, input_key)
+            raise AuphonicError("Auphonic attach failed")
+        return super().attach_service_input(production_id, track_id, service_id, input_key)
+
+
+@pytest.mark.parametrize("repoint_before_failing", [False, True])
+def test_failed_attach_leaves_raw_track_active_and_retry_succeeds(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    moto_s3,
+    tmp_path,
+    repoint_before_failing,
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    client = AttachFailsOnceClient(repoint_before_failing=repoint_before_failing)
+
+    def run():
+        plan = plan_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            filename="Tr3.webm",
+            cozytrack_client=cozytrack,
+        )
+        corrected = tmp_path / "work" / plan.corrected_filename
+        corrected.parent.mkdir(exist_ok=True)
+        corrected.write_bytes(b"stretched audio")
+        return apply_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            plan=plan,
+            corrected_path=corrected,
+            client=client,
+            cozytrack_client=cozytrack,
+            duration_probe=lambda path: 4626.522,
+        )
+
+    with pytest.raises(AuphonicError, match="attach failed"):
+        run()
+    assert get_media_artifact(
+        runtime_paths.db_file, session.session_uid, kind="raw_track_corrected", role="guest2"
+    ) is None
+    assert client.offset_updates == []
+
+    result = run()
+
+    assert [r.filename for r in result.records] == ["Tr3_drift_corrected.flac"]
+    assert [(t, o) for _p, t, o in client.offset_updates] == [
+        ("Remote 1", pytest.approx(1.292)),
+        ("Remote 2", pytest.approx(2.212)),
+    ]
+
+
+TWO_DRIFTING_TRACKS = [
+    ("host1", "Tr1.webm", 4628.734, "host"),
+    ("guest1", "Tr2.webm", 4626.000, "guest-a"),
+    ("guest2", "Tr3.webm", 4624.100, "guest-b"),
+]
+
+
+def _two_drifting_plans(config, runtime_paths, session, cozytrack, filenames):
+    return [
+        plan_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            filename=name,
+            cozytrack_client=cozytrack,
+        )
+        for name in filenames
+    ]
+
+
+def test_correcting_one_of_two_drifting_tracks_changes_nothing(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    moto_s3,
+    tmp_path,
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar,
+        tracks=TWO_DRIFTING_TRACKS,
+    )
+    [plan] = _two_drifting_plans(config, runtime_paths, session, cozytrack, ["Tr3.webm"])
+    corrected = tmp_path / plan.corrected_filename
+    corrected.write_bytes(b"stretched audio")
+    client = FakeAuphonicClient()
+
+    with pytest.raises(
+        AuphonicError,
+        match=r"Tr2\.webm also disagree.*--correct-drift Tr2\.webm --correct-drift Tr3\.webm --apply",
+    ):
+        apply_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            plan=plan,
+            corrected_path=corrected,
+            client=client,
+            cozytrack_client=cozytrack,
+            duration_probe=lambda path: plan.target_duration_seconds,
+        )
+
+    assert client.attachments == []
+    assert client.offset_updates == []
+    assert get_media_artifact(
+        runtime_paths.db_file, session.session_uid, kind="raw_track_corrected", role="guest2"
+    ) is None
+
+
+def test_correcting_both_drifting_tracks_together_applies_offsets(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    moto_s3,
+    tmp_path,
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar,
+        tracks=TWO_DRIFTING_TRACKS,
+    )
+    plans = _two_drifting_plans(
+        config, runtime_paths, session, cozytrack, ["Tr2.webm", "Tr3.webm"]
+    )
+    corrections = []
+    targets = {}
+    for plan in plans:
+        path = tmp_path / plan.corrected_filename
+        path.write_bytes(plan.corrected_filename.encode())
+        corrections.append((plan, path))
+        targets[path.name] = plan.target_duration_seconds
+    client = FakeAuphonicClient()
+
+    result = apply_drift_corrections(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        corrections=corrections,
+        client=client,
+        cozytrack_client=cozytrack,
+        duration_probe=lambda path: targets[path.name],
+    )
+
+    assert sorted(t for _p, t, _s, _k in client.attachments) == ["Remote 1", "Remote 2"]
+    assert [(t, o) for _p, t, o in client.offset_updates] == [
+        ("Remote 1", pytest.approx(1.084)),
+        ("Remote 2", pytest.approx(2.212)),
+    ]
+    assert sorted(r.role for r in result.records) == ["guest1", "guest2"]

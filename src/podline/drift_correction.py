@@ -24,9 +24,9 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
-from podline.artifacts import materialize_artifact_record, store_artifact_file
+from podline.artifacts import materialize_artifact_record
 from podline.auphonic import (
     AuphonicAssetDuration,
     AuphonicClient,
@@ -36,8 +36,8 @@ from podline.auphonic import (
     DurationProbe,
     TrackDriftDiagnosis,
     _OFFSET_CREATED_AT_TOLERANCE_SECONDS,
-    _artifact_key,
     _find_multi_input_track_for_asset,
+    _input_file_basename,
     _validate_offset_production_state,
     diagnose_offset_timing,
     inspect_production,
@@ -54,7 +54,8 @@ from podline.models import (
     RuntimePaths,
     SessionRecord,
 )
-from podline.repository import record_session_event
+from podline.repository import record_session_event, register_media_artifact
+from podline.storage import MediaStorage, StorageError, sha256_of_file
 
 # Real clock drift is a few hundred ppm at most (the Safari case was ~524 ppm).
 # Anything far larger is a different failure that a stretch would only hide.
@@ -109,8 +110,8 @@ class DriftPreviewResult:
 
 @dataclass(frozen=True)
 class DriftCorrectionResult:
-    record: MediaArtifactRecord
-    track_id: str
+    records: List[MediaArtifactRecord]
+    track_ids: List[str]
     offset_result: AuphonicOffsetResult
 
 
@@ -193,6 +194,23 @@ def plan_drift_correction(
 # ---- Rendering ----
 
 
+# ffmpeg's asetrate takes a whole-number rate, so relabelling at the source
+# rate could be off by up to 0.5 Hz: ~10 ppm at 48 kHz, ~75 ms over two hours.
+# Relabelling after upsampling by this factor keeps the error to ~2 ppm.
+_STRETCH_UPSAMPLE_FACTOR = 5
+
+
+def stretch_filter(sample_rate: int, stretch_ratio: float) -> tuple:
+    """ffmpeg filter that lengthens audio by ``stretch_ratio``, and the ratio
+    it actually achieves after whole-number rate rounding."""
+    upsampled = sample_rate * _STRETCH_UPSAMPLE_FACTOR
+    relabelled = int(round(upsampled / stretch_ratio))
+    audio_filter = (
+        f"aresample={upsampled},asetrate={relabelled},aresample={sample_rate}"
+    )
+    return audio_filter, upsampled / relabelled
+
+
 def render_drift_corrected_track(
     source: Path, destination: Path, *, stretch_ratio: float
 ) -> None:
@@ -208,9 +226,7 @@ def render_drift_corrected_track(
     temporary = destination.with_name(f".{destination.stem}.podline-tmp.flac")
     if temporary.exists():
         temporary.unlink()
-    audio_filter = (
-        f"asetrate={sample_rate / stretch_ratio:.6f},aresample={sample_rate}"
-    )
+    audio_filter, _achieved = stretch_filter(sample_rate, stretch_ratio)
     result = subprocess.run(
         [
             ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
@@ -277,10 +293,15 @@ def preview_drift_correction(
         plan, corrected_path, duration_probe
     )
 
-    # Timeline = the reference track's time. Other tracks sit at their usual
-    # length-based offsets; the target sits at its Cozytrack start.
+    # Timeline = the reference track's time. The target sits at its Cozytrack
+    # start; other tracks at their usual length-based offsets, except another
+    # drifting track, whose length is wrong too, which sits at its start time.
     others = [(plan.reference.asset, 0.0)] + [
-        (d.asset, d.duration_offset_seconds) for d in plan.other_diagnoses
+        (
+            d.asset,
+            d.created_at_offset_seconds if d.flagged else d.duration_offset_seconds,
+        )
+        for d in plan.other_diagnoses
     ]
     other_paths = [
         (_materialize(config, runtime_paths, asset), offset) for asset, offset in others
@@ -342,65 +363,202 @@ def apply_drift_correction(
     client: Optional[AuphonicClientProtocol] = None,
     cozytrack_client: Optional[CozytrackClientProtocol] = None,
     duration_probe: DurationProbe = probe_audio_duration_from_packets,
+    storage: Optional[MediaStorage] = None,
 ) -> DriftCorrectionResult:
-    """Upload the corrected track, re-point its Auphonic slot, apply offsets."""
-    client = client or AuphonicClient(config)
-    details = inspect_production(config, plan.production_id, client=client)
-    _validate_offset_production_state(details)
-    track = _find_multi_input_track_for_asset(
-        details.get("multi_input_files") or [], plan.diagnosis.asset
-    )
-    track_id = str(track.get("id") or "").strip()
-    if not track_id:
-        raise AuphonicError(
-            f"Auphonic track for {plan.diagnosis.asset.filename} has no id"
-        )
-    corrected_duration = _checked_corrected_duration(
-        plan, corrected_path, duration_probe
-    )
-    service_id = resolve_auphonic_service_id(config)
-
-    asset = plan.diagnosis.asset
-    record = store_artifact_file(
-        config=config,
-        runtime_paths=runtime_paths,
-        db_file=db_file,
-        session_uid=session.session_uid,
-        kind=ArtifactKind.RAW_TRACK_CORRECTED.value,
-        source_path=corrected_path,
-        content_type="audio/flac",
-        role=asset.role,
-        duration_seconds=corrected_duration,
-        source_provider=asset.source_provider,
-        source_id=asset.source_id,
-    )
-    client.attach_service_input(
-        plan.production_id, track_id, service_id, _artifact_key(config, record)
-    )
-    record_session_event(
-        db_file,
-        session_uid=session.session_uid,
-        timestamp=datetime.now(timezone.utc).isoformat(),
-        detail=(
-            f"drift-corrected {asset.filename}: off by {plan.diagnosis.lost_seconds:+.3f}s "
-            f"({plan.diagnosis.ppm:+.0f} ppm), stretched x{plan.stretch_ratio:.6f} to "
-            f"{record.filename} ({corrected_duration:.3f}s) and attached to "
-            f"Auphonic track {track_id}"
-        ),
-    )
-    offset_result = offset_session_auphonic_production(
+    """Apply a single correction; see ``apply_drift_corrections``."""
+    return apply_drift_corrections(
         config=config,
         runtime_paths=runtime_paths,
         db_file=db_file,
         session=session,
-        apply=True,
+        corrections=[(plan, corrected_path)],
         client=client,
         cozytrack_client=cozytrack_client,
         duration_probe=duration_probe,
+        storage=storage,
     )
+
+
+def apply_drift_corrections(
+    *,
+    config: AppConfig,
+    runtime_paths: RuntimePaths,
+    db_file: str,
+    session: SessionRecord,
+    corrections: Sequence[Tuple[DriftCorrectionPlan, Path]],
+    client: Optional[AuphonicClientProtocol] = None,
+    cozytrack_client: Optional[CozytrackClientProtocol] = None,
+    duration_probe: DurationProbe = probe_audio_duration_from_packets,
+    storage: Optional[MediaStorage] = None,
+) -> DriftCorrectionResult:
+    """Upload corrected tracks, re-point their Auphonic slots, apply offsets.
+
+    Ordered so a failure leaves a state the same command can retry:
+
+    1. Check everything that can be checked first: every drifting track is
+       being corrected, each render has the planned length, the production
+       accepts changes, and each track's Auphonic slot is found.
+    2. Upload the corrected files to S3. This changes nothing that Podline
+       or Auphonic reads.
+    3. Point each Auphonic slot at its corrected file. A slot that already
+       points there (from an earlier, interrupted attempt) is matched too.
+    4. Only then register the corrected artifacts locally, so Podline never
+       selects a corrected track that Auphonic does not have.
+    5. Apply offsets with the normal planner.
+    """
+    if not corrections:
+        raise AuphonicError("No drift corrections to apply")
+    plans = [plan for plan, _path in corrections]
+    _require_all_drifting_tracks(plans, session.session_uid)
+
+    client = client or AuphonicClient(config)
+    production_id = plans[0].production_id
+    details = inspect_production(config, production_id, client=client)
+    _validate_offset_production_state(details)
+    inspected = details.get("multi_input_files") or []
+    service_id = resolve_auphonic_service_id(config)
+    storage = storage or MediaStorage(config.storage)
+
+    staged = []
+    for plan, corrected_path in corrections:
+        duration = _checked_corrected_duration(plan, corrected_path, duration_probe)
+        track = _find_track_for_correction(inspected, plan)
+        track_id = str(track.get("id") or "").strip()
+        if not track_id:
+            raise AuphonicError(
+                f"Auphonic track for {plan.diagnosis.asset.filename} has no id"
+            )
+        staged.append((plan, corrected_path, duration, track_id))
+
+    uploaded = []
+    for plan, corrected_path, duration, track_id in staged:
+        sha256 = sha256_of_file(corrected_path)
+        key = storage.key_for(
+            session_uid=session.session_uid,
+            kind=ArtifactKind.RAW_TRACK_CORRECTED.value,
+            sha256=sha256,
+            filename=corrected_path.name,
+        )
+        try:
+            s3_uri = storage.upload_file(
+                local_path=corrected_path,
+                key=key,
+                content_type="audio/flac",
+                sha256=sha256,
+            )
+        except StorageError as exc:
+            raise AuphonicError(str(exc)) from exc
+        uploaded.append((plan, corrected_path, duration, track_id, sha256, key, s3_uri))
+
+    for plan, _path, _duration, track_id, _sha, key, _uri in uploaded:
+        client.attach_service_input(production_id, track_id, service_id, key)
+
+    timestamp = datetime.now(timezone.utc).isoformat()
+    records = []
+    for plan, corrected_path, duration, track_id, sha256, _key, s3_uri in uploaded:
+        asset = plan.diagnosis.asset
+        records.append(
+            register_media_artifact(
+                db_file,
+                session_uid=session.session_uid,
+                kind=ArtifactKind.RAW_TRACK_CORRECTED.value,
+                role=asset.role,
+                filename=corrected_path.name,
+                content_type="audio/flac",
+                byte_size=corrected_path.stat().st_size,
+                sha256=sha256,
+                duration_seconds=duration,
+                s3_uri=s3_uri,
+                source_provider=asset.source_provider,
+                source_id=asset.source_id,
+                timestamp=timestamp,
+            )
+        )
+        record_session_event(
+            db_file,
+            session_uid=session.session_uid,
+            timestamp=timestamp,
+            detail=(
+                f"drift-corrected {asset.filename}: off by "
+                f"{plan.diagnosis.lost_seconds:+.3f}s ({plan.diagnosis.ppm:+.0f} ppm), "
+                f"stretched x{plan.stretch_ratio:.6f} to {corrected_path.name} "
+                f"({duration:.3f}s) and attached to Auphonic track {track_id}"
+            ),
+        )
+
+    try:
+        offset_result = offset_session_auphonic_production(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=db_file,
+            session=session,
+            apply=True,
+            client=client,
+            cozytrack_client=cozytrack_client,
+            duration_probe=duration_probe,
+        )
+    except AuphonicError as exc:
+        raise AuphonicError(
+            f"Corrected tracks are uploaded, attached and recorded, but applying "
+            f"offsets failed: {exc}. Finish with: pod auphonic-offset "
+            f"{session.session_uid} --apply"
+        ) from exc
     return DriftCorrectionResult(
-        record=record, track_id=track_id, offset_result=offset_result
+        records=records,
+        track_ids=[item[3] for item in uploaded],
+        offset_result=offset_result,
     )
+
+
+def _require_all_drifting_tracks(
+    plans: Sequence[DriftCorrectionPlan], session_uid: str
+) -> None:
+    """Refuse before any change unless every drifting track is corrected.
+
+    Offsets are only applied once no track is outside tolerance, so
+    correcting one of two drifting tracks would change the production and
+    then stop with an error."""
+    chosen = {plan.diagnosis.asset.filename for plan in plans}
+    if len(chosen) != len(plans):
+        raise AuphonicError("The same track was given to --correct-drift twice")
+    references = {plan.reference.asset.filename for plan in plans}
+    if len(references) != 1:
+        raise AuphonicError("Drift corrections were planned against different references")
+    remaining = sorted(
+        diagnosis.asset.filename
+        for plan in plans
+        for diagnosis in plan.other_diagnoses
+        if diagnosis.flagged and diagnosis.asset.filename not in chosen
+    )
+    if remaining:
+        flags = " ".join(f"--correct-drift {name}" for name in sorted(chosen | set(remaining)))
+        raise AuphonicError(
+            f"{', '.join(dict.fromkeys(remaining))} also disagree with their "
+            "Cozytrack start times. Offsets can only be applied once every "
+            "drifting track is corrected, so nothing was changed. Preview each "
+            "one, then apply them together: "
+            f"pod auphonic-offset {session_uid} {flags} --apply"
+        )
+
+
+def _find_track_for_correction(
+    multi_input_files: List[Dict], plan: DriftCorrectionPlan
+) -> Dict:
+    """The Auphonic slot holding this track: still on the raw file, or
+    already re-pointed at the corrected file by an interrupted attempt."""
+    names = {
+        plan.diagnosis.asset.filename.lower(),
+        plan.corrected_filename.lower(),
+    }
+    matches = [
+        track
+        for track in multi_input_files
+        if _input_file_basename(track.get("input_file")).lower() in names
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    # Fall back to the standard matcher for its detailed error message.
+    return _find_multi_input_track_for_asset(multi_input_files, plan.diagnosis.asset)
 
 
 # ---- Speech activity and clip selection ----

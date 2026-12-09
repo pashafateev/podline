@@ -1417,7 +1417,7 @@ def test_auphonic_offset_correct_drift_previews_without_uploading(
 
     monkeypatch.setattr(cli_module, "preview_drift_correction", fake_preview)
     monkeypatch.setattr(
-        cli_module, "apply_drift_correction",
+        cli_module, "apply_drift_corrections",
         lambda **kwargs: pytest.fail("preview must not apply"),
     )
 
@@ -1450,10 +1450,10 @@ def test_auphonic_offset_correct_drift_apply_uploads_and_sets_offsets(
     applied = {}
 
     def fake_apply(**kwargs):
-        applied["path"] = kwargs["corrected_path"].name
+        applied["path"] = [path.name for _plan, path in kwargs["corrections"]]
         return SimpleNamespace(
-            record=SimpleNamespace(s3_uri="s3://bucket/sessions/sd-drift/raw_track_corrected/x/Tr3_drift_corrected.flac"),
-            track_id="guest1",
+            records=[SimpleNamespace(filename="Tr3_drift_corrected.flac", s3_uri="s3://bucket/sessions/sd-drift/raw_track_corrected/x/Tr3_drift_corrected.flac")],
+            track_ids=["guest1"],
             offset_result=AuphonicOffsetResult(
                 plan=AuphonicOffsetPlan(
                     production_id="prod-1",
@@ -1471,7 +1471,7 @@ def test_auphonic_offset_correct_drift_apply_uploads_and_sets_offsets(
             ),
         )
 
-    monkeypatch.setattr(cli_module, "apply_drift_correction", fake_apply)
+    monkeypatch.setattr(cli_module, "apply_drift_corrections", fake_apply)
 
     result = runner.invoke(
         app,
@@ -1479,10 +1479,11 @@ def test_auphonic_offset_correct_drift_apply_uploads_and_sets_offsets(
     )
 
     assert result.exit_code == 0, result.stdout
-    assert applied == {"path": "Tr3_drift_corrected.flac"}
+    assert applied == {"path": ["Tr3_drift_corrected.flac"]}
     assert "Drift Correction Applied" in result.stdout
     assert "raw_track_corrected" in result.stdout
     assert "Tr3.webm kept unchanged" in result.stdout
+    assert "auphonic_track=guest1" in result.stdout
     assert "Auphonic Offset Applied" in result.stdout
     assert "2.217" in result.stdout
 

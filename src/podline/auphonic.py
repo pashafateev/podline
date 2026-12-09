@@ -1720,6 +1720,14 @@ def diagnose_offset_timing(
             )
         )
         reference_duration = Decimal(str(reference.duration_seconds))
+        if reference_duration - created_at_offset <= 0:
+            raise AuphonicError(
+                f"Cozytrack createdAt for {item.asset.filename} is "
+                f"{created_at_offset:.3f}s after {reference.asset.filename}'s, "
+                f"at or beyond that track's end ({reference_duration:.3f}s); "
+                "the start times are inconsistent with the audio. Check the "
+                "Cozytrack session before computing offsets."
+            )
         diagnoses.append(
             TrackDriftDiagnosis(
                 asset=item.asset,
