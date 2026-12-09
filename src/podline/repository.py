@@ -242,6 +242,27 @@ def update_session_status(
         connection.commit()
 
 
+def record_session_event(
+    db_file: str, *, session_uid: str, timestamp: str, detail: str
+) -> None:
+    """Append a history event that does not change the session's status."""
+    with connect(db_file) as connection:
+        row = connection.execute(
+            "SELECT status FROM sessions WHERE session_uid = ?", (session_uid,)
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Session not found: {session_uid}")
+        status = row[0]
+        connection.execute(
+            """
+            INSERT INTO events (session_uid, from_state, to_state, timestamp, detail)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (session_uid, status, status, timestamp, detail),
+        )
+        connection.commit()
+
+
 def reconcile_artifact_roles(
     db_file: str,
     *,

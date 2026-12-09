@@ -1,0 +1,576 @@
+"""Drift diagnosis and correction for tracks whose recorder clock ran off.
+
+The numbers in the episode fixture come from session sd-ddc7865b (2026-12-07):
+a Safari guest track (Tr3) came out 2.422 s short over a 77-minute take with
+a continuous packet timeline. Stretching it so it spans its Cozytrack start to
+the common stop was verified by ear.
+"""
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from podline.auphonic import (
+    AuphonicDriftError,
+    AuphonicError,
+    plan_session_auphonic_offset,
+)
+from podline.cozytrack.client import CozytrackSession, CozytrackTrack
+from podline.drift_correction import (
+    apply_drift_correction,
+    choose_check_windows,
+    parse_rms_levels,
+    plan_drift_correction,
+    render_drift_corrected_track,
+    speech_activity_from_levels,
+)
+from podline.repository import connect, get_media_artifact
+
+EPISODE_TRACKS = [
+    ("host1", "Tr1.webm", 4628.734, "host"),
+    ("guest1", "Tr2.webm", 4627.442, "guest-a"),
+    ("guest2", "Tr3.webm", 4624.100, "guest-b"),
+]
+EPISODE_CREATED_AT = [0.0, 1.084, 2.212]
+
+
+class FakeCozytrackClient:
+    def __init__(self, session: CozytrackSession) -> None:
+        self.session = session
+
+    def get_session(self, session_id: str) -> CozytrackSession:
+        return self.session
+
+
+class FakeAuphonicClient:
+    def __init__(self, tracks=None) -> None:
+        self.tracks = tracks or [
+            {"id": "Host", "type": "multitrack", "input_file": "sessions/x/raw_track/a/Tr1.webm"},
+            {"id": "Remote 1", "type": "multitrack", "input_file": "sessions/x/raw_track/b/Tr2.webm"},
+            {"id": "Remote 2", "type": "multitrack", "input_file": "sessions/x/raw_track/c/Tr3.webm"},
+        ]
+        self.offset_updates = []
+        self.attachments = []
+
+    def get_production(self, production_id: str):
+        return {
+            "status_code": 200,
+            "data": {
+                "uuid": production_id,
+                "status": 10,
+                "status_string": "Production Not Started Yet",
+                "start_allowed": True,
+                "change_allowed": True,
+                "multi_input_files": [dict(track) for track in self.tracks],
+                "output_files": [],
+            },
+        }
+
+    def attach_service_input(self, production_id, track_id, service_id, input_key):
+        self.attachments.append((production_id, track_id, service_id, input_key))
+        for track in self.tracks:
+            if track["id"] == track_id:
+                track["input_file"] = input_key
+        return {"status_code": 200, "data": {}}
+
+    def update_multi_input_file_offset(self, production_id, track_id, offset):
+        self.offset_updates.append((production_id, track_id, offset))
+        for track in self.tracks:
+            if track["id"] == track_id:
+                track["offset"] = offset
+        return {"status_code": 200, "data": {"id": track_id, "offset": offset}}
+
+
+def _episode_session(
+    tmp_path,
+    runtime_paths,
+    session_factory,
+    artifact_registrar,
+    *,
+    tracks=EPISODE_TRACKS,
+    created_at_offsets=EPISODE_CREATED_AT,
+):
+    session = session_factory(
+        runtime_paths.db_file,
+        session_uid="sd-drift",
+        status="auphonic_prepared",
+        auphonic_production_id="prod-123",
+        cozytrack_session_id="ct-drift",
+    )
+    ct_tracks = []
+    for index, (role, filename, duration, participant_id) in enumerate(tracks, start=1):
+        path = tmp_path / filename
+        path.write_bytes(f"track-{index}".encode())
+        source_id = f"ct-track-{index}"
+        artifact_registrar(
+            runtime_paths.db_file,
+            runtime_paths,
+            session_uid=session.session_uid,
+            kind="raw_track",
+            role=role,
+            path=path,
+            duration_seconds=duration,
+            source_provider="cozytrack",
+            source_id=source_id,
+        )
+        ct_tracks.append(
+            CozytrackTrack(
+                id=source_id,
+                participant_name=role,
+                status="complete",
+                created_at=f"2026-12-05T15:03:{17.786 + created_at_offsets[index - 1]:06.3f}Z",
+                participant_id=participant_id,
+            )
+        )
+    return session, FakeCozytrackClient(
+        CozytrackSession(
+            id="ct-drift",
+            name="Drift episode",
+            status="ready",
+            finalized_at="2026-12-05T16:30:00Z",
+            tracks=ct_tracks,
+        )
+    )
+
+
+# ---- Diagnosis in the existing offset check ----
+
+
+def test_offset_check_names_drifting_track_with_amount_rate_and_fix(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+
+    with pytest.raises(AuphonicDriftError) as excinfo:
+        plan_session_auphonic_offset(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            client=FakeAuphonicClient(),
+            cozytrack_client=cozytrack,
+        )
+
+    message = str(excinfo.value)
+    assert "Tr3.webm" in message
+    assert "2.422s shorter" in message
+    assert "31.4 ms/min" in message
+    assert "524 ppm" in message
+    assert "--correct-drift Tr3.webm" in message
+    # Kept for operators and log searches that know the old wording.
+    assert "createdAt" in message and "exceeds" in message
+    flagged = [d for d in excinfo.value.diagnoses if d.flagged]
+    assert [d.asset.filename for d in flagged] == ["Tr3.webm"]
+    assert flagged[0].lost_seconds == pytest.approx(2.422, abs=1e-6)
+    assert excinfo.value.reference.asset.filename == "Tr1.webm"
+
+
+def test_offset_check_describes_a_long_track_as_gaining_time(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path,
+        runtime_paths,
+        session_factory,
+        artifact_registrar,
+        tracks=[
+            ("host1", "Tr1.webm", 100.0, "host"),
+            ("guest1", "Tr2.webm", 99.0, "guest-a"),
+            ("guest2", "Tr3.webm", 98.0, "guest-b"),
+        ],
+        created_at_offsets=[0.0, 1.0, 3.0],
+    )
+
+    with pytest.raises(AuphonicDriftError, match=r"Tr3\.webm is 1\.000s longer"):
+        plan_session_auphonic_offset(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            client=FakeAuphonicClient(),
+            cozytrack_client=cozytrack,
+        )
+
+
+def test_offset_plan_uses_corrected_track_in_place_of_raw_track(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    corrected = tmp_path / "Tr3_drift_corrected.flac"
+    corrected.write_bytes(b"corrected")
+    artifact_registrar(
+        runtime_paths.db_file,
+        runtime_paths,
+        session_uid=session.session_uid,
+        kind="raw_track_corrected",
+        role="guest2",
+        path=corrected,
+        duration_seconds=4626.522,
+        source_provider="cozytrack",
+        source_id="ct-track-3",
+    )
+    client = FakeAuphonicClient()
+    client.tracks[2]["input_file"] = "sessions/x/raw_track_corrected/d/Tr3_drift_corrected.flac"
+
+    plan = plan_session_auphonic_offset(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        client=client,
+        cozytrack_client=cozytrack,
+    )
+
+    assert [(t.asset.filename, t.track_id) for t in plan.targets] == [
+        ("Tr2.webm", "Remote 1"),
+        ("Tr3_drift_corrected.flac", "Remote 2"),
+    ]
+    assert [t.offset_seconds for t in plan.targets] == pytest.approx([1.292, 2.212])
+
+
+# ---- Planning a correction ----
+
+
+def test_plan_drift_correction_matches_hand_verified_episode_fix(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+
+    assert plan.diagnosis.asset.filename == "Tr3.webm"
+    assert plan.reference.asset.filename == "Tr1.webm"
+    assert plan.start_offset_seconds == pytest.approx(2.212)
+    assert plan.target_duration_seconds == pytest.approx(4626.522)
+    # Same factor as the hand fix: asetrate=48000*4624.100/4626.522.
+    assert plan.stretch_ratio == pytest.approx(4626.522 / 4624.100)
+    assert plan.diagnosis.ppm == pytest.approx(523.8, abs=0.1)
+    assert plan.corrected_filename == "Tr3_drift_corrected.flac"
+
+
+@pytest.mark.parametrize(
+    ("filename", "message"),
+    [
+        ("Tr1.webm", "reference"),
+        ("Tr2.webm", "within"),
+        ("Tr9.webm", "No spoken track named Tr9.webm"),
+    ],
+)
+def test_plan_drift_correction_refuses_unsuitable_tracks(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    tmp_path,
+    filename,
+    message,
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+
+    with pytest.raises(AuphonicError, match=message):
+        plan_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            filename=filename,
+            cozytrack_client=cozytrack,
+        )
+
+
+def test_plan_drift_correction_refuses_implausible_drift(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path,
+        runtime_paths,
+        session_factory,
+        artifact_registrar,
+        tracks=[
+            ("host1", "Tr1.webm", 1000.0, "host"),
+            ("guest1", "Tr2.webm", 999.0, "guest-a"),
+            ("guest2", "Tr3.webm", 990.0, "guest-b"),
+        ],
+        created_at_offsets=[0.0, 1.0, 2.0],
+    )
+
+    with pytest.raises(AuphonicError, match="exceeds the 2000 ppm limit"):
+        plan_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            filename="Tr3.webm",
+            cozytrack_client=cozytrack,
+        )
+
+
+def test_plan_drift_correction_requires_cozytrack_start_times(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session = session_factory(
+        runtime_paths.db_file,
+        session_uid="sd-two",
+        status="auphonic_prepared",
+        auphonic_production_id="prod-123",
+    )
+    for role, name, duration in [("host1", "Tr1.webm", 10.0), ("host2", "Tr2.webm", 9.0)]:
+        path = tmp_path / name
+        path.write_bytes(name.encode())
+        artifact_registrar(
+            runtime_paths.db_file,
+            runtime_paths,
+            session_uid=session.session_uid,
+            kind="raw_track",
+            role=role,
+            path=path,
+            duration_seconds=duration,
+        )
+
+    with pytest.raises(AuphonicError, match="Cozytrack start times"):
+        plan_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            filename="Tr2.webm",
+        )
+
+
+# ---- Rendering ----
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe required",
+)
+def test_render_drift_corrected_track_stretches_to_target_length(tmp_path) -> None:
+    source = tmp_path / "tone.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi",
+            "-i", "sine=frequency=440:sample_rate=48000:duration=10",
+            str(source),
+        ],
+        check=True,
+    )
+    destination = tmp_path / "out" / "tone_drift_corrected.flac"
+
+    render_drift_corrected_track(source, destination, stretch_ratio=1.01)
+
+    probe = json.loads(
+        subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries",
+                "stream=sample_rate,codec_name:format=duration", "-of", "json",
+                str(destination),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    assert probe["streams"][0]["codec_name"] == "flac"
+    assert probe["streams"][0]["sample_rate"] == "48000"
+    assert float(probe["format"]["duration"]) == pytest.approx(10.1, abs=0.01)
+
+
+# ---- Applying ----
+
+
+def test_apply_drift_correction_uploads_attaches_and_sets_offsets(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    moto_s3,
+    tmp_path,
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+    corrected = tmp_path / "work" / plan.corrected_filename
+    corrected.parent.mkdir()
+    corrected.write_bytes(b"stretched audio")
+    client = FakeAuphonicClient()
+
+    result = apply_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        plan=plan,
+        corrected_path=corrected,
+        client=client,
+        cozytrack_client=cozytrack,
+        duration_probe=lambda path: 4626.517,
+    )
+
+    record = get_media_artifact(
+        runtime_paths.db_file, session.session_uid, kind="raw_track_corrected", role="guest2"
+    )
+    assert record is not None
+    assert record.filename == "Tr3_drift_corrected.flac"
+    assert record.source_id == "ct-track-3"
+    assert record.duration_seconds == pytest.approx(4626.517)
+    assert get_media_artifact(
+        runtime_paths.db_file, session.session_uid, kind="raw_track", role="guest2"
+    ).filename == "Tr3.webm"
+
+    assert len(client.attachments) == 1
+    production_id, track_id, service_id, key = client.attachments[0]
+    assert (production_id, track_id, service_id) == ("prod-123", "Remote 2", "svc-podline")
+    assert key.endswith(f"/raw_track_corrected/{record.sha256}/Tr3_drift_corrected.flac")
+
+    assert [(t, o) for _p, t, o in client.offset_updates] == [
+        ("Remote 1", pytest.approx(1.292)),
+        ("Remote 2", pytest.approx(2.217)),
+    ]
+    assert result.offset_result.applied is True
+
+    with connect(runtime_paths.db_file) as connection:
+        details = [
+            row[0]
+            for row in connection.execute(
+                "SELECT detail FROM events WHERE session_uid = ?", (session.session_uid,)
+            )
+        ]
+    assert any("drift-corrected Tr3.webm" in detail for detail in details)
+
+
+def test_apply_drift_correction_rejects_render_of_wrong_length(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+    corrected = tmp_path / plan.corrected_filename
+    corrected.write_bytes(b"stretched audio")
+    client = FakeAuphonicClient()
+
+    with pytest.raises(AuphonicError, match="expected 4626.522s"):
+        apply_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            plan=plan,
+            corrected_path=corrected,
+            client=client,
+            cozytrack_client=cozytrack,
+            duration_probe=lambda path: 4624.100,
+        )
+    assert client.attachments == []
+    assert client.offset_updates == []
+
+
+# ---- Check clips ----
+
+
+def test_parse_rms_levels_reads_ffmpeg_metadata_output() -> None:
+    text = "\n".join(
+        [
+            "frame:0    pts:0       pts_time:0",
+            "lavfi.astats.Overall.RMS_level=-42.5",
+            "frame:1    pts:400     pts_time:0.05",
+            "lavfi.astats.Overall.RMS_level=-inf",
+            "frame:2    pts:800     pts_time:0.1",
+            "lavfi.astats.Overall.RMS_level=-12.0",
+        ]
+    )
+
+    assert parse_rms_levels(text) == [-42.5, -120.0, -12.0]
+
+
+def test_speech_activity_marks_loud_frames() -> None:
+    levels = [-80.0] * 50 + [-20.0] * 30 + [-80.0] * 50
+
+    activity = speech_activity_from_levels(levels)
+
+    assert not any(activity[:40])
+    assert all(activity[55:75])
+    assert not any(activity[95:])
+
+
+def test_choose_check_windows_prefers_exchanges_with_target_across_timeline() -> None:
+    frames_per_second = 20
+    total = 600 * frames_per_second  # 10 minutes
+    target = [False] * total
+    other = [False] * total
+
+    def talk(track, start_s, end_s):
+        for i in range(start_s * frames_per_second, end_s * frames_per_second):
+            track[i] = True
+
+    # Rapid back-and-forth around 2:00 and 8:00; target alone around 5:00.
+    for t in range(120, 150, 4):
+        talk(target, t, t + 2)
+        talk(other, t + 2, t + 4)
+    for t in range(480, 510, 4):
+        talk(other, t, t + 2)
+        talk(target, t + 2, t + 4)
+    talk(target, 300, 330)
+
+    windows = choose_check_windows(
+        target_activity=target,
+        other_activity=[other],
+        frames_per_second=frames_per_second,
+        window_seconds=30,
+        bins=2,
+    )
+
+    assert len(windows) == 2
+    assert 110 <= windows[0] <= 130
+    assert 470 <= windows[1] <= 490

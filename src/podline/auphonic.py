@@ -150,6 +150,59 @@ DurationProbe = Callable[[Path], float]
 _OFFSET_CREATED_AT_TOLERANCE_SECONDS = 0.5
 
 
+@dataclass(frozen=True)
+class TrackDriftDiagnosis:
+    """How one track's length compares with what its start time implies.
+
+    Cozytrack stops every recorder together, so a track that started
+    ``created_at_offset_seconds`` after the reference should be
+    ``expected_duration_seconds`` long. A track that is shorter lost time
+    (recorder clock ran slow, or audio missing); a longer one gained time
+    (clock ran fast, or it stopped late). The two causes look identical here.
+    """
+
+    asset: MediaArtifactRecord
+    duration_seconds: float
+    duration_offset_seconds: float
+    created_at_offset_seconds: float
+    expected_duration_seconds: float
+
+    @property
+    def lost_seconds(self) -> float:
+        return self.expected_duration_seconds - self.duration_seconds
+
+    @property
+    def flagged(self) -> bool:
+        return abs(self.lost_seconds) > _OFFSET_CREATED_AT_TOLERANCE_SECONDS + 1e-9
+
+    @property
+    def stretch_ratio(self) -> float:
+        return self.expected_duration_seconds / self.duration_seconds
+
+    @property
+    def ppm(self) -> float:
+        return (self.stretch_ratio - 1) * 1_000_000
+
+    @property
+    def ms_per_minute(self) -> float:
+        return self.lost_seconds / (self.expected_duration_seconds / 60) * 1000
+
+
+class AuphonicDriftError(AuphonicError):
+    """Raised when a track's length disagrees with its Cozytrack start time."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        diagnoses: List[TrackDriftDiagnosis],
+        reference: "AuphonicAssetDuration",
+    ) -> None:
+        super().__init__(message)
+        self.diagnoses = diagnoses
+        self.reference = reference
+
+
 class AuphonicClientProtocol(Protocol):
     def create_production(
         self, *, title: str, track_count: int, preset_id: str
@@ -846,7 +899,19 @@ def _spoken_raw_tracks(
     artifacts = list_media_artifacts(
         db_file, session_uid, kind=ArtifactKind.RAW_TRACK.value
     )
-    tracks = [artifact for artifact in artifacts if artifact.role != "mix"]
+    # A drift-corrected copy stands in for its raw track everywhere tracks are
+    # chosen (prepare, offsets, stem bindings); the raw track stays as history.
+    corrected_by_role = {
+        artifact.role: artifact
+        for artifact in list_media_artifacts(
+            db_file, session_uid, kind=ArtifactKind.RAW_TRACK_CORRECTED.value
+        )
+    }
+    tracks = [
+        corrected_by_role.get(artifact.role, artifact)
+        for artifact in artifacts
+        if artifact.role != "mix"
+    ]
     if not tracks:
         raise AuphonicError(
             f"No raw track artifacts registered for session {session_uid}"
@@ -1633,20 +1698,20 @@ def _load_cozytrack_offset_topology(
     )
 
 
-def _validate_offset_timing_against_created_at(
+def diagnose_offset_timing(
     *,
     asset_durations: List[AuphonicAssetDuration],
     reference: AuphonicAssetDuration,
     created_at_by_source_id: Dict[str, datetime],
-) -> None:
+) -> List[TrackDriftDiagnosis]:
+    """Compare each track's length with what its Cozytrack start implies."""
     reference_source_id = (reference.asset.source_id or "").strip()
     reference_created_at = created_at_by_source_id[reference_source_id]
-    tolerance = Decimal(str(_OFFSET_CREATED_AT_TOLERANCE_SECONDS))
+    diagnoses = []
     for item in asset_durations:
+        if item is reference:
+            continue
         source_id = (item.asset.source_id or "").strip()
-        duration_offset = Decimal(str(reference.duration_seconds)) - Decimal(
-            str(item.duration_seconds)
-        )
         created_at_offset = Decimal(
             str(
                 (
@@ -1654,28 +1719,84 @@ def _validate_offset_timing_against_created_at(
                 ).total_seconds()
             )
         )
-        difference = abs(duration_offset - created_at_offset)
-        if difference > tolerance:
-            raise AuphonicError(
-                f"Duration-derived offset for {item.asset.filename} "
-                f"({duration_offset:.3f}s) disagrees with Cozytrack createdAt "
-                f"offset ({created_at_offset:.3f}s) relative to "
-                f"{reference.asset.filename}; difference {difference:.3f}s "
-                f"exceeds {_OFFSET_CREATED_AT_TOLERANCE_SECONDS:.3f}s "
-                "tolerance. Recorder stop times may not match."
+        reference_duration = Decimal(str(reference.duration_seconds))
+        diagnoses.append(
+            TrackDriftDiagnosis(
+                asset=item.asset,
+                duration_seconds=item.duration_seconds,
+                duration_offset_seconds=float(
+                    reference_duration - Decimal(str(item.duration_seconds))
+                ),
+                created_at_offset_seconds=float(created_at_offset),
+                expected_duration_seconds=float(
+                    reference_duration - created_at_offset
+                ),
             )
+        )
+    return diagnoses
 
 
-def plan_session_auphonic_offset(
+def _validate_offset_timing_against_created_at(
+    *,
+    session_uid: str,
+    asset_durations: List[AuphonicAssetDuration],
+    reference: AuphonicAssetDuration,
+    created_at_by_source_id: Dict[str, datetime],
+) -> None:
+    diagnoses = diagnose_offset_timing(
+        asset_durations=asset_durations,
+        reference=reference,
+        created_at_by_source_id=created_at_by_source_id,
+    )
+    flagged = [diagnosis for diagnosis in diagnoses if diagnosis.flagged]
+    if not flagged:
+        return
+    lines = [
+        f"Track timing disagrees with Cozytrack createdAt start times "
+        f"(relative to {reference.asset.filename}); the difference exceeds the "
+        f"{_OFFSET_CREATED_AT_TOLERANCE_SECONDS:.3f}s tolerance."
+    ]
+    for diagnosis in flagged:
+        direction = "shorter" if diagnosis.lost_seconds > 0 else "longer"
+        minutes = diagnosis.expected_duration_seconds / 60
+        lines.append(
+            f"{diagnosis.asset.filename} is {abs(diagnosis.lost_seconds):.3f}s "
+            f"{direction} than its start time and the common stop imply "
+            f"(started {diagnosis.created_at_offset_seconds:.3f}s after "
+            f"{reference.asset.filename}; {abs(diagnosis.ms_per_minute):.1f} "
+            f"ms/min, {abs(diagnosis.ppm):.0f} ppm over {minutes:.1f} min). "
+            "Likely cause: that recorder's audio clock "
+            f"{'ran slow' if diagnosis.lost_seconds > 0 else 'ran fast'} "
+            "(seen with Safari), or it "
+            f"{'started late or stopped early' if diagnosis.lost_seconds > 0 else 'stopped late'}. "
+            "Preview a correction (stretch the track to its expected length; "
+            "nothing is uploaded) with: "
+            f"pod auphonic-offset {session_uid} --correct-drift {diagnosis.asset.filename}"
+        )
+    raise AuphonicDriftError(
+        "\n".join(lines), diagnoses=diagnoses, reference=reference
+    )
+
+
+@dataclass(frozen=True)
+class OffsetTiming:
+    asset_durations: List[AuphonicAssetDuration]
+    reference: AuphonicAssetDuration
+    local_assets: List[AuphonicAssetDuration]
+    # Empty when Cozytrack start times were not needed or not available.
+    created_at_by_source_id: Dict[str, datetime]
+
+
+def load_offset_timing(
     *,
     config: AppConfig,
     runtime_paths: RuntimePaths,
     db_file: str,
     session: SessionRecord,
-    client: Optional[AuphonicClientProtocol] = None,
     cozytrack_client: Optional[CozytrackClientProtocol] = None,
     duration_probe: DurationProbe = probe_audio_duration_from_packets,
-) -> AuphonicOffsetPlan:
+) -> OffsetTiming:
+    """Load each spoken track's duration and, when needed, its Cozytrack start."""
     tracks = sorted(
         _spoken_raw_tracks(config, db_file, session.session_uid),
         key=lambda artifact: _recorder_order_key(artifact.role),
@@ -1718,11 +1839,41 @@ def plan_session_auphonic_offset(
         created_at_by_source_id = topology.created_at_by_source_id
 
     reference = max(asset_durations, key=lambda item: item.duration_seconds)
-    if created_at_by_source_id:
+    return OffsetTiming(
+        asset_durations=asset_durations,
+        reference=reference,
+        local_assets=local_assets,
+        created_at_by_source_id=created_at_by_source_id,
+    )
+
+
+def plan_session_auphonic_offset(
+    *,
+    config: AppConfig,
+    runtime_paths: RuntimePaths,
+    db_file: str,
+    session: SessionRecord,
+    client: Optional[AuphonicClientProtocol] = None,
+    cozytrack_client: Optional[CozytrackClientProtocol] = None,
+    duration_probe: DurationProbe = probe_audio_duration_from_packets,
+) -> AuphonicOffsetPlan:
+    timing = load_offset_timing(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=db_file,
+        session=session,
+        cozytrack_client=cozytrack_client,
+        duration_probe=duration_probe,
+    )
+    asset_durations = timing.asset_durations
+    local_assets = timing.local_assets
+    reference = timing.reference
+    if timing.created_at_by_source_id:
         _validate_offset_timing_against_created_at(
+            session_uid=session.session_uid,
             asset_durations=asset_durations,
             reference=reference,
-            created_at_by_source_id=created_at_by_source_id,
+            created_at_by_source_id=timing.created_at_by_source_id,
         )
 
     client = client or AuphonicClient(config)
