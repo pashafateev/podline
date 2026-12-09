@@ -1803,8 +1803,14 @@ def load_offset_timing(
     session: SessionRecord,
     cozytrack_client: Optional[CozytrackClientProtocol] = None,
     duration_probe: DurationProbe = probe_audio_duration_from_packets,
+    require_start_times: bool = False,
 ) -> OffsetTiming:
-    """Load each spoken track's duration and, when needed, its Cozytrack start."""
+    """Load each spoken track's duration and, when needed, its Cozytrack start.
+
+    Ordinary offsets only need start times for sessions with more than two
+    tracks of differing lengths. ``require_start_times`` loads them for any
+    multi-track session, as an explicit drift correction needs them even
+    when lengths are equal or there are only two tracks."""
     tracks = sorted(
         _spoken_raw_tracks(config, db_file, session.session_uid),
         key=lambda artifact: _recorder_order_key(artifact.role),
@@ -1836,7 +1842,7 @@ def load_offset_timing(
     # Equal durations already produce no offset targets. Local multitrack
     # recorder imports can take that path without Cozytrack metadata.
     needs_offsets = len({item.duration_seconds for item in asset_durations}) > 1
-    if len(asset_durations) > 2 and needs_offsets:
+    if require_start_times or (len(asset_durations) > 2 and needs_offsets):
         topology = _load_cozytrack_offset_topology(
             config=config,
             session=session,

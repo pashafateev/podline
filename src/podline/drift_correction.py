@@ -54,7 +54,7 @@ from podline.models import (
     RuntimePaths,
     SessionRecord,
 )
-from podline.repository import record_session_event, register_media_artifact
+from podline.repository import register_media_artifacts_with_events
 from podline.storage import MediaStorage, StorageError, sha256_of_file
 
 # Real clock drift is a few hundred ppm at most (the Safari case was ~524 ppm).
@@ -128,6 +128,11 @@ def plan_drift_correction(
     cozytrack_client: Optional[CozytrackClientProtocol] = None,
     duration_probe: DurationProbe = probe_audio_duration_from_packets,
 ) -> DriftCorrectionPlan:
+    if not session.cozytrack_session_id:
+        raise AuphonicError(
+            f"Drift correction needs Cozytrack start times (createdAt) for every "
+            f"track; session {session.session_uid} has no Cozytrack session."
+        )
     timing = load_offset_timing(
         config=config,
         runtime_paths=runtime_paths,
@@ -135,14 +140,8 @@ def plan_drift_correction(
         session=session,
         cozytrack_client=cozytrack_client,
         duration_probe=duration_probe,
+        require_start_times=True,
     )
-    if not timing.created_at_by_source_id:
-        raise AuphonicError(
-            f"Drift correction needs Cozytrack start times (createdAt) for every "
-            f"track; session {session.session_uid} has none. It is only "
-            "available for Cozytrack sessions with more than two tracks of "
-            "different lengths."
-        )
 
     wanted = filename.strip().lower()
     matches = [
@@ -257,19 +256,38 @@ def ensure_corrected_track(
     out_dir: Path,
     duration_probe: DurationProbe = probe_audio_duration_from_packets,
 ) -> Path:
-    """Return the rendered corrected track, rendering it if missing or stale."""
+    """Return the rendered corrected track, rendering it unless an earlier
+    render came from the same source audio with the same stretch."""
     corrected_path = out_dir / plan.corrected_filename
-    if corrected_path.exists():
+    stamp_path = corrected_path.with_name(corrected_path.name + ".source.json")
+    stamp = _render_stamp(plan)
+    if corrected_path.exists() and stamp_path.exists():
         try:
-            _checked_corrected_duration(plan, corrected_path, duration_probe)
-            return corrected_path
-        except AuphonicError:
-            pass  # stale render from a different plan; render again
+            reusable = json.loads(stamp_path.read_text()) == stamp
+        except (OSError, ValueError):
+            reusable = False
+        if reusable:
+            try:
+                _checked_corrected_duration(plan, corrected_path, duration_probe)
+                return corrected_path
+            except AuphonicError:
+                pass  # damaged render; render again
+    if stamp_path.exists():
+        stamp_path.unlink()
     source = _materialize(config, runtime_paths, plan.diagnosis.asset)
     render_drift_corrected_track(
         source, corrected_path, stretch_ratio=plan.stretch_ratio
     )
+    stamp_path.write_text(json.dumps(stamp, sort_keys=True))
     return corrected_path
+
+
+def _render_stamp(plan: DriftCorrectionPlan) -> Dict:
+    return {
+        "source_sha256": plan.diagnosis.asset.sha256,
+        "stretch_ratio": repr(plan.stretch_ratio),
+        "upsample_factor": _STRETCH_UPSAMPLE_FACTOR,
+    }
 
 
 def preview_drift_correction(
@@ -453,38 +471,39 @@ def apply_drift_corrections(
     for plan, _path, _duration, track_id, _sha, key, _uri in uploaded:
         client.attach_service_input(production_id, track_id, service_id, key)
 
-    timestamp = datetime.now(timezone.utc).isoformat()
-    records = []
+    # One transaction: either every corrected track becomes active in Podline
+    # or none does, so an interruption never strands a half-applied set.
+    artifacts = []
+    details = []
     for plan, corrected_path, duration, track_id, sha256, _key, s3_uri in uploaded:
         asset = plan.diagnosis.asset
-        records.append(
-            register_media_artifact(
-                db_file,
-                session_uid=session.session_uid,
-                kind=ArtifactKind.RAW_TRACK_CORRECTED.value,
-                role=asset.role,
-                filename=corrected_path.name,
-                content_type="audio/flac",
-                byte_size=corrected_path.stat().st_size,
-                sha256=sha256,
-                duration_seconds=duration,
-                s3_uri=s3_uri,
-                source_provider=asset.source_provider,
-                source_id=asset.source_id,
-                timestamp=timestamp,
-            )
+        artifacts.append(
+            {
+                "kind": ArtifactKind.RAW_TRACK_CORRECTED.value,
+                "role": asset.role,
+                "filename": corrected_path.name,
+                "content_type": "audio/flac",
+                "byte_size": corrected_path.stat().st_size,
+                "sha256": sha256,
+                "duration_seconds": duration,
+                "s3_uri": s3_uri,
+                "source_provider": asset.source_provider,
+                "source_id": asset.source_id,
+            }
         )
-        record_session_event(
-            db_file,
-            session_uid=session.session_uid,
-            timestamp=timestamp,
-            detail=(
-                f"drift-corrected {asset.filename}: off by "
-                f"{plan.diagnosis.lost_seconds:+.3f}s ({plan.diagnosis.ppm:+.0f} ppm), "
-                f"stretched x{plan.stretch_ratio:.6f} to {corrected_path.name} "
-                f"({duration:.3f}s) and attached to Auphonic track {track_id}"
-            ),
+        details.append(
+            f"drift-corrected {asset.filename}: off by "
+            f"{plan.diagnosis.lost_seconds:+.3f}s ({plan.diagnosis.ppm:+.0f} ppm), "
+            f"stretched x{plan.stretch_ratio:.6f} to {corrected_path.name} "
+            f"({duration:.3f}s) and attached to Auphonic track {track_id}"
         )
+    records = register_media_artifacts_with_events(
+        db_file,
+        session_uid=session.session_uid,
+        artifacts=artifacts,
+        details=details,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+    )
 
     try:
         offset_result = offset_session_auphonic_production(

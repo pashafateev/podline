@@ -838,3 +838,203 @@ def test_correcting_both_drifting_tracks_together_applies_offsets(
         ("Remote 2", pytest.approx(2.212)),
     ]
     assert sorted(r.role for r in result.records) == ["guest1", "guest2"]
+
+
+# ---- Second review follow-ups ----
+
+
+def test_cached_render_is_redone_when_source_audio_changes(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path, monkeypatch
+) -> None:
+    import podline.drift_correction as drift_module
+    from podline.drift_correction import ensure_corrected_track
+
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    renders = []
+
+    def fake_render(source, destination, *, stretch_ratio):
+        renders.append(Path(source).read_bytes())
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"render of " + Path(source).read_bytes())
+
+    monkeypatch.setattr(drift_module, "render_drift_corrected_track", fake_render)
+
+    def plan_and_ensure():
+        plan = plan_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            filename="Tr3.webm",
+            cozytrack_client=cozytrack,
+        )
+        return ensure_corrected_track(
+            config=config,
+            runtime_paths=runtime_paths,
+            plan=plan,
+            out_dir=tmp_path / "check",
+            duration_probe=lambda path: 4626.522,
+        )
+
+    plan_and_ensure()
+    plan_and_ensure()
+    assert renders == [b"track-3"]  # second call reused the render
+
+    replacement = tmp_path / "replacement" / "Tr3.webm"
+    replacement.parent.mkdir()
+    replacement.write_bytes(b"different audio, same length")
+    artifact_registrar(
+        runtime_paths.db_file,
+        runtime_paths,
+        session_uid=session.session_uid,
+        kind="raw_track",
+        role="guest2",
+        path=replacement,
+        duration_seconds=4624.100,
+        source_provider="cozytrack",
+        source_id="ct-track-3",
+    )
+
+    path = plan_and_ensure()
+
+    assert renders == [b"track-3", b"different audio, same length"]
+    assert path.read_bytes() == b"render of different audio, same length"
+
+
+def test_interrupted_multi_track_registration_changes_nothing_and_retries(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    moto_s3,
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import podline.repository as repository_module
+
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar,
+        tracks=TWO_DRIFTING_TRACKS,
+    )
+    client = FakeAuphonicClient()
+
+    def run():
+        plans = _two_drifting_plans(
+            config, runtime_paths, session, cozytrack, ["Tr2.webm", "Tr3.webm"]
+        )
+        corrections = []
+        targets = {}
+        for plan in plans:
+            path = tmp_path / plan.corrected_filename
+            path.write_bytes(plan.corrected_filename.encode())
+            corrections.append((plan, path))
+            targets[path.name] = plan.target_duration_seconds
+        return apply_drift_corrections(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            corrections=corrections,
+            client=client,
+            cozytrack_client=cozytrack,
+            duration_probe=lambda path: targets[path.name],
+        )
+
+    real_insert = repository_module._insert_media_artifact
+    calls = {"count": 0}
+
+    def insert_fails_on_second(connection, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise RuntimeError("process stopped mid-registration")
+        return real_insert(connection, **kwargs)
+
+    monkeypatch.setattr(repository_module, "_insert_media_artifact", insert_fails_on_second)
+    with pytest.raises(RuntimeError, match="mid-registration"):
+        run()
+    for role in ("guest1", "guest2"):
+        assert get_media_artifact(
+            runtime_paths.db_file, session.session_uid, kind="raw_track_corrected", role=role
+        ) is None
+    with connect(runtime_paths.db_file) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM events WHERE detail LIKE 'drift-corrected%'"
+        ).fetchone()[0] == 0
+    assert client.offset_updates == []
+
+    monkeypatch.setattr(repository_module, "_insert_media_artifact", real_insert)
+    result = run()
+
+    assert sorted(r.role for r in result.records) == ["guest1", "guest2"]
+    assert [(t, o) for _p, t, o in client.offset_updates] == [
+        ("Remote 1", pytest.approx(1.084)),
+        ("Remote 2", pytest.approx(2.212)),
+    ]
+
+
+def test_plan_drift_correction_works_for_two_track_session(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path,
+        runtime_paths,
+        session_factory,
+        artifact_registrar,
+        tracks=[
+            ("host1", "Tr1.webm", 1000.0, "host"),
+            ("guest1", "Tr2.webm", 998.0, "guest-a"),
+        ],
+        created_at_offsets=[0.0, 1.0],
+    )
+
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr2.webm",
+        cozytrack_client=cozytrack,
+    )
+
+    assert plan.target_duration_seconds == pytest.approx(999.0)
+    assert plan.stretch_ratio == pytest.approx(999.0 / 998.0)
+
+
+def test_plan_drift_correction_works_when_track_lengths_are_equal(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path,
+        runtime_paths,
+        session_factory,
+        artifact_registrar,
+        tracks=[
+            ("host1", "Tr1.webm", 1000.0, "host"),
+            ("guest1", "Tr2.webm", 1000.0, "guest-a"),
+            ("guest2", "Tr3.webm", 1000.0, "guest-b"),
+        ],
+        created_at_offsets=[0.0, 0.0, 1.0],
+    )
+
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+
+    assert plan.diagnosis.lost_seconds == pytest.approx(-1.0)  # gained a second
+    assert plan.target_duration_seconds == pytest.approx(999.0)
+    assert plan.stretch_ratio == pytest.approx(0.999)
