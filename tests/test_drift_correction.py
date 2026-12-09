@@ -1166,3 +1166,186 @@ def test_choose_check_windows_uses_eligible_runner_up_in_a_bin() -> None:
 
     assert len(windows) == 1
     assert 180 <= windows[0] <= 210
+
+
+# ---- Fourth review follow-ups ----
+
+
+def _register_corrected_tr3(runtime_paths, artifact_registrar, session, tmp_path):
+    corrected = tmp_path / "Tr3_drift_corrected.flac"
+    corrected.write_bytes(b"corrected")
+    artifact_registrar(
+        runtime_paths.db_file,
+        runtime_paths,
+        session_uid=session.session_uid,
+        kind="raw_track_corrected",
+        role="guest2",
+        path=corrected,
+        duration_seconds=4626.522,
+        source_provider="cozytrack",
+        source_id="ct-track-3",
+    )
+
+
+def _roles_by_filename(config, runtime_paths, session):
+    from podline.auphonic import _spoken_raw_tracks
+
+    return {
+        artifact.filename: artifact.role
+        for artifact in _spoken_raw_tracks(config, runtime_paths.db_file, session.session_uid)
+    }
+
+
+def test_role_swap_on_reingest_keeps_correction_with_its_speaker(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    from podline.repository import reconcile_artifact_roles
+
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, _cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    _register_corrected_tr3(runtime_paths, artifact_registrar, session, tmp_path)
+
+    reconcile_artifact_roles(
+        runtime_paths.db_file,
+        session_uid=session.session_uid,
+        status="auphonic_prepared",
+        role_updates={"guest1": "guest2", "guest2": "guest1"},
+        timestamp="later",
+        detail="re-ingest swapped guest roles",
+    )
+
+    assert _roles_by_filename(config, runtime_paths, session) == {
+        "Tr1.webm": "host1",
+        "Tr3_drift_corrected.flac": "guest1",
+        "Tr2.webm": "guest2",
+    }
+    corrected = get_media_artifact(
+        runtime_paths.db_file, session.session_uid, kind="raw_track_corrected", role="guest1"
+    )
+    assert corrected is not None and corrected.source_id == "ct-track-3"
+
+
+def test_correction_pairs_by_source_id_even_if_roles_diverged(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, _cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    _register_corrected_tr3(runtime_paths, artifact_registrar, session, tmp_path)
+    # Raw roles swapped by an older re-ingest that did not know about corrections.
+    with connect(runtime_paths.db_file) as connection:
+        for old, new in (("guest1", "tmp"), ("guest2", "guest1"), ("tmp", "guest2")):
+            connection.execute(
+                "UPDATE media_artifacts SET role = ? WHERE session_uid = ? AND kind = 'raw_track' AND role = ?",
+                (new, session.session_uid, old),
+            )
+        connection.commit()
+
+    assert _roles_by_filename(config, runtime_paths, session) == {
+        "Tr1.webm": "host1",
+        "Tr3_drift_corrected.flac": "guest1",
+        "Tr2.webm": "guest2",
+    }
+
+
+def test_apply_checks_every_offset_slot_before_changing_anything(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    moto_s3,
+    tmp_path,
+) -> None:
+    import boto3
+
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+    corrected = tmp_path / plan.corrected_filename
+    corrected.write_bytes(b"stretched audio")
+    client = FakeAuphonicClient()
+    client.tracks[1]["input_file"] = "sessions/x/raw_track/b/Renamed.webm"  # Tr2's slot gone
+
+    with pytest.raises(AuphonicError, match="Could not match Auphonic track for Tr2.webm"):
+        apply_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            plan=plan,
+            corrected_path=corrected,
+            client=client,
+            cozytrack_client=cozytrack,
+            duration_probe=lambda path: 4626.522,
+        )
+
+    assert client.attachments == []
+    assert client.offset_updates == []
+    assert get_media_artifact(
+        runtime_paths.db_file, session.session_uid, kind="raw_track_corrected", role="guest2"
+    ) is None
+    listing = boto3.client("s3", region_name="us-east-1").list_objects_v2(
+        Bucket=config.storage.bucket, Prefix=f"sessions/{session.session_uid}/raw_track_corrected/"
+    )
+    assert listing.get("KeyCount", 0) == 0
+
+
+def test_cached_render_is_redone_when_render_file_is_replaced(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path, monkeypatch
+) -> None:
+    import podline.drift_correction as drift_module
+    from podline.drift_correction import ensure_corrected_track
+
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    renders = []
+
+    def fake_render(source, destination, *, stretch_ratio):
+        renders.append(1)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"genuine render")
+
+    monkeypatch.setattr(drift_module, "render_drift_corrected_track", fake_render)
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+
+    def ensure():
+        return ensure_corrected_track(
+            config=config,
+            runtime_paths=runtime_paths,
+            plan=plan,
+            out_dir=tmp_path / "check",
+            duration_probe=lambda path: 4626.522,  # same length either way
+        )
+
+    path = ensure()
+    path.write_bytes(b"someone else's audio, same length")
+
+    path = ensure()
+
+    assert len(renders) == 2
+    assert path.read_bytes() == b"genuine render"

@@ -303,6 +303,7 @@ def reconcile_artifact_roles(
         return
     items = sorted(role_updates.items())
     kind = ArtifactKind.RAW_TRACK.value
+    corrected_kind = ArtifactKind.RAW_TRACK_CORRECTED.value
     with connect(db_file) as connection:
         for index, (old_role, _new_role) in enumerate(items):
             placeholder = f"__reconcile_{index}__"
@@ -323,6 +324,15 @@ def reconcile_artifact_roles(
                 "UPDATE assets SET role = ? WHERE session_uid = ? AND role = ?",
                 (placeholder, session_uid, old_role),
             )
+            # Drift-corrected copies follow their raw track's role.
+            connection.execute(
+                """
+                UPDATE media_artifacts
+                SET role = ?, updated_at = ?
+                WHERE session_uid = ? AND kind = ? AND role = ?
+                """,
+                (placeholder, timestamp, session_uid, corrected_kind, old_role),
+            )
         for index, (_old_role, new_role) in enumerate(items):
             placeholder = f"__reconcile_{index}__"
             connection.execute(
@@ -336,6 +346,14 @@ def reconcile_artifact_roles(
             connection.execute(
                 "UPDATE assets SET role = ? WHERE session_uid = ? AND role = ?",
                 (new_role, session_uid, placeholder),
+            )
+            connection.execute(
+                """
+                UPDATE media_artifacts
+                SET role = ?
+                WHERE session_uid = ? AND kind = ? AND role = ?
+                """,
+                (new_role, session_uid, corrected_kind, placeholder),
             )
         connection.execute(
             """

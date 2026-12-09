@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
@@ -901,22 +901,49 @@ def _spoken_raw_tracks(
     )
     # A drift-corrected copy stands in for its raw track everywhere tracks are
     # chosen (prepare, offsets, stem bindings); the raw track stays as history.
-    corrected_by_role = {
-        artifact.role: artifact
-        for artifact in list_media_artifacts(
+    tracks = _substitute_corrected_tracks(
+        [artifact for artifact in artifacts if artifact.role != "mix"],
+        list_media_artifacts(
             db_file, session_uid, kind=ArtifactKind.RAW_TRACK_CORRECTED.value
-        )
-    }
-    tracks = [
-        corrected_by_role.get(artifact.role, artifact)
-        for artifact in artifacts
-        if artifact.role != "mix"
-    ]
+        ),
+    )
     if not tracks:
         raise AuphonicError(
             f"No raw track artifacts registered for session {session_uid}"
         )
     return tracks
+
+
+def _substitute_corrected_tracks(
+    raw_tracks: List[MediaArtifactRecord],
+    corrected: List[MediaArtifactRecord],
+) -> List[MediaArtifactRecord]:
+    """Swap in each raw track's corrected copy.
+
+    Pairs by source track id, which survives Cozytrack re-ingest remapping
+    roles; falls back to role only when neither side has a source id. The
+    substituted record takes the raw track's current role.
+    """
+    by_source = {
+        (item.source_provider, item.source_id): item
+        for item in corrected
+        if item.source_id
+    }
+    by_role = {item.role: item for item in corrected if not item.source_id}
+    substituted = []
+    for raw in raw_tracks:
+        match = (
+            by_source.get((raw.source_provider, raw.source_id))
+            if raw.source_id
+            else by_role.get(raw.role)
+        )
+        if match is None:
+            substituted.append(raw)
+        elif match.role == raw.role:
+            substituted.append(match)
+        else:
+            substituted.append(dataclass_replace(match, role=raw.role))
+    return substituted
 
 
 def _artifact_key(config: AppConfig, artifact: MediaArtifactRecord) -> str:

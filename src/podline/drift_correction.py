@@ -263,8 +263,12 @@ def ensure_corrected_track(
     stamp = _render_stamp(plan)
     if corrected_path.exists() and stamp_path.exists():
         try:
-            reusable = json.loads(stamp_path.read_text()) == stamp
-        except (OSError, ValueError):
+            recorded = json.loads(stamp_path.read_text())
+            reusable = (
+                {key: recorded.get(key) for key in stamp} == stamp
+                and recorded.get("rendered_sha256") == sha256_of_file(corrected_path)
+            )
+        except (OSError, ValueError, AttributeError):
             reusable = False
         if reusable:
             try:
@@ -278,7 +282,12 @@ def ensure_corrected_track(
     render_drift_corrected_track(
         source, corrected_path, stretch_ratio=plan.stretch_ratio
     )
-    stamp_path.write_text(json.dumps(stamp, sort_keys=True))
+    stamp_path.write_text(
+        json.dumps(
+            {**stamp, "rendered_sha256": sha256_of_file(corrected_path)},
+            sort_keys=True,
+        )
+    )
     return corrected_path
 
 
@@ -457,6 +466,7 @@ def apply_drift_corrections(
         },
         cozytrack_client=cozytrack_client,
         duration_probe=duration_probe,
+        inspected=inspected,
     )
 
     uploaded = []
@@ -549,6 +559,7 @@ def _require_projected_timing_in_tolerance(
     measured: Dict[str, Tuple[str, float]],
     cozytrack_client: Optional[CozytrackClientProtocol],
     duration_probe: DurationProbe,
+    inspected: List[Dict],
 ) -> None:
     """Re-plan with the rendered files' measured lengths before changing
     anything. A render a few ms long can become the new reference and shift
@@ -593,6 +604,13 @@ def _require_projected_timing_in_tolerance(
             f"{_OFFSET_CREATED_AT_TOLERANCE_SECONDS:.3f}s tolerance ({details}). "
             "Nothing was uploaded or changed. Fix the remaining tracks by hand."
         )
+    # Every other track that will get a nonzero offset needs its Auphonic slot;
+    # find out now rather than after the corrected inputs are attached.
+    for item in projected:
+        if item is reference or item.asset.role in measured:
+            continue
+        if item.duration_seconds != reference.duration_seconds:
+            _find_multi_input_track_for_asset(inspected, item.asset)
 
 
 def _require_all_drifting_tracks(
