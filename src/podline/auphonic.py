@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
@@ -148,6 +148,59 @@ DurationProbe = Callable[[Path], float]
 # Allow recorder setup and container packet-timing jitter while still rejecting
 # whole-second stop overhangs that duration-only alignment would misinterpret.
 _OFFSET_CREATED_AT_TOLERANCE_SECONDS = 0.5
+
+
+@dataclass(frozen=True)
+class TrackDriftDiagnosis:
+    """How one track's length compares with what its start time implies.
+
+    Cozytrack stops every recorder together, so a track that started
+    ``created_at_offset_seconds`` after the reference should be
+    ``expected_duration_seconds`` long. A track that is shorter lost time
+    (recorder clock ran slow, or audio missing); a longer one gained time
+    (clock ran fast, or it stopped late). The two causes look identical here.
+    """
+
+    asset: MediaArtifactRecord
+    duration_seconds: float
+    duration_offset_seconds: float
+    created_at_offset_seconds: float
+    expected_duration_seconds: float
+
+    @property
+    def lost_seconds(self) -> float:
+        return self.expected_duration_seconds - self.duration_seconds
+
+    @property
+    def flagged(self) -> bool:
+        return abs(self.lost_seconds) > _OFFSET_CREATED_AT_TOLERANCE_SECONDS + 1e-9
+
+    @property
+    def stretch_ratio(self) -> float:
+        return self.expected_duration_seconds / self.duration_seconds
+
+    @property
+    def ppm(self) -> float:
+        return (self.stretch_ratio - 1) * 1_000_000
+
+    @property
+    def ms_per_minute(self) -> float:
+        return self.lost_seconds / (self.expected_duration_seconds / 60) * 1000
+
+
+class AuphonicDriftError(AuphonicError):
+    """Raised when a track's length disagrees with its Cozytrack start time."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        diagnoses: List[TrackDriftDiagnosis],
+        reference: "AuphonicAssetDuration",
+    ) -> None:
+        super().__init__(message)
+        self.diagnoses = diagnoses
+        self.reference = reference
 
 
 class AuphonicClientProtocol(Protocol):
@@ -846,12 +899,51 @@ def _spoken_raw_tracks(
     artifacts = list_media_artifacts(
         db_file, session_uid, kind=ArtifactKind.RAW_TRACK.value
     )
-    tracks = [artifact for artifact in artifacts if artifact.role != "mix"]
+    # A drift-corrected copy stands in for its raw track everywhere tracks are
+    # chosen (prepare, offsets, stem bindings); the raw track stays as history.
+    tracks = _substitute_corrected_tracks(
+        [artifact for artifact in artifacts if artifact.role != "mix"],
+        list_media_artifacts(
+            db_file, session_uid, kind=ArtifactKind.RAW_TRACK_CORRECTED.value
+        ),
+    )
     if not tracks:
         raise AuphonicError(
             f"No raw track artifacts registered for session {session_uid}"
         )
     return tracks
+
+
+def _substitute_corrected_tracks(
+    raw_tracks: List[MediaArtifactRecord],
+    corrected: List[MediaArtifactRecord],
+) -> List[MediaArtifactRecord]:
+    """Swap in each raw track's corrected copy.
+
+    Pairs by source track id, which survives Cozytrack re-ingest remapping
+    roles; falls back to role only when neither side has a source id. The
+    substituted record takes the raw track's current role.
+    """
+    by_source = {
+        (item.source_provider, item.source_id): item
+        for item in corrected
+        if item.source_id
+    }
+    by_role = {item.role: item for item in corrected if not item.source_id}
+    substituted = []
+    for raw in raw_tracks:
+        match = (
+            by_source.get((raw.source_provider, raw.source_id))
+            if raw.source_id
+            else by_role.get(raw.role)
+        )
+        if match is None:
+            substituted.append(raw)
+        elif match.role == raw.role:
+            substituted.append(match)
+        else:
+            substituted.append(dataclass_replace(match, role=raw.role))
+    return substituted
 
 
 def _artifact_key(config: AppConfig, artifact: MediaArtifactRecord) -> str:
@@ -1633,20 +1725,20 @@ def _load_cozytrack_offset_topology(
     )
 
 
-def _validate_offset_timing_against_created_at(
+def diagnose_offset_timing(
     *,
     asset_durations: List[AuphonicAssetDuration],
     reference: AuphonicAssetDuration,
     created_at_by_source_id: Dict[str, datetime],
-) -> None:
+) -> List[TrackDriftDiagnosis]:
+    """Compare each track's length with what its Cozytrack start implies."""
     reference_source_id = (reference.asset.source_id or "").strip()
     reference_created_at = created_at_by_source_id[reference_source_id]
-    tolerance = Decimal(str(_OFFSET_CREATED_AT_TOLERANCE_SECONDS))
+    diagnoses = []
     for item in asset_durations:
+        if item is reference:
+            continue
         source_id = (item.asset.source_id or "").strip()
-        duration_offset = Decimal(str(reference.duration_seconds)) - Decimal(
-            str(item.duration_seconds)
-        )
         created_at_offset = Decimal(
             str(
                 (
@@ -1654,28 +1746,98 @@ def _validate_offset_timing_against_created_at(
                 ).total_seconds()
             )
         )
-        difference = abs(duration_offset - created_at_offset)
-        if difference > tolerance:
+        reference_duration = Decimal(str(reference.duration_seconds))
+        if reference_duration - created_at_offset <= 0:
             raise AuphonicError(
-                f"Duration-derived offset for {item.asset.filename} "
-                f"({duration_offset:.3f}s) disagrees with Cozytrack createdAt "
-                f"offset ({created_at_offset:.3f}s) relative to "
-                f"{reference.asset.filename}; difference {difference:.3f}s "
-                f"exceeds {_OFFSET_CREATED_AT_TOLERANCE_SECONDS:.3f}s "
-                "tolerance. Recorder stop times may not match."
+                f"Cozytrack createdAt for {item.asset.filename} is "
+                f"{created_at_offset:.3f}s after {reference.asset.filename}'s, "
+                f"at or beyond that track's end ({reference_duration:.3f}s); "
+                "the start times are inconsistent with the audio. Check the "
+                "Cozytrack session before computing offsets."
             )
+        diagnoses.append(
+            TrackDriftDiagnosis(
+                asset=item.asset,
+                duration_seconds=item.duration_seconds,
+                duration_offset_seconds=float(
+                    reference_duration - Decimal(str(item.duration_seconds))
+                ),
+                created_at_offset_seconds=float(created_at_offset),
+                expected_duration_seconds=float(
+                    reference_duration - created_at_offset
+                ),
+            )
+        )
+    return diagnoses
 
 
-def plan_session_auphonic_offset(
+def _validate_offset_timing_against_created_at(
+    *,
+    session_uid: str,
+    asset_durations: List[AuphonicAssetDuration],
+    reference: AuphonicAssetDuration,
+    created_at_by_source_id: Dict[str, datetime],
+) -> None:
+    diagnoses = diagnose_offset_timing(
+        asset_durations=asset_durations,
+        reference=reference,
+        created_at_by_source_id=created_at_by_source_id,
+    )
+    flagged = [diagnosis for diagnosis in diagnoses if diagnosis.flagged]
+    if not flagged:
+        return
+    lines = [
+        f"Track timing disagrees with Cozytrack createdAt start times "
+        f"(relative to {reference.asset.filename}); the difference exceeds the "
+        f"{_OFFSET_CREATED_AT_TOLERANCE_SECONDS:.3f}s tolerance."
+    ]
+    for diagnosis in flagged:
+        direction = "shorter" if diagnosis.lost_seconds > 0 else "longer"
+        minutes = diagnosis.expected_duration_seconds / 60
+        lines.append(
+            f"{diagnosis.asset.filename} is {abs(diagnosis.lost_seconds):.3f}s "
+            f"{direction} than its start time and the common stop imply "
+            f"(started {diagnosis.created_at_offset_seconds:.3f}s after "
+            f"{reference.asset.filename}; {abs(diagnosis.ms_per_minute):.1f} "
+            f"ms/min, {abs(diagnosis.ppm):.0f} ppm over {minutes:.1f} min). "
+            "Likely cause: that recorder's audio clock "
+            f"{'ran slow' if diagnosis.lost_seconds > 0 else 'ran fast'} "
+            "(seen with Safari), or it "
+            f"{'started late or stopped early' if diagnosis.lost_seconds > 0 else 'stopped late'}. "
+            "Preview a correction (stretch the track to its expected length; "
+            "nothing is uploaded) with: "
+            f"pod auphonic-offset {session_uid} --correct-drift {diagnosis.asset.filename}"
+        )
+    raise AuphonicDriftError(
+        "\n".join(lines), diagnoses=diagnoses, reference=reference
+    )
+
+
+@dataclass(frozen=True)
+class OffsetTiming:
+    asset_durations: List[AuphonicAssetDuration]
+    reference: AuphonicAssetDuration
+    local_assets: List[AuphonicAssetDuration]
+    # Empty when Cozytrack start times were not needed or not available.
+    created_at_by_source_id: Dict[str, datetime]
+
+
+def load_offset_timing(
     *,
     config: AppConfig,
     runtime_paths: RuntimePaths,
     db_file: str,
     session: SessionRecord,
-    client: Optional[AuphonicClientProtocol] = None,
     cozytrack_client: Optional[CozytrackClientProtocol] = None,
     duration_probe: DurationProbe = probe_audio_duration_from_packets,
-) -> AuphonicOffsetPlan:
+    require_start_times: bool = False,
+) -> OffsetTiming:
+    """Load each spoken track's duration and, when needed, its Cozytrack start.
+
+    Ordinary offsets only need start times for sessions with more than two
+    tracks of differing lengths. ``require_start_times`` loads them for any
+    multi-track session, as an explicit drift correction needs them even
+    when lengths are equal or there are only two tracks."""
     tracks = sorted(
         _spoken_raw_tracks(config, db_file, session.session_uid),
         key=lambda artifact: _recorder_order_key(artifact.role),
@@ -1707,7 +1869,7 @@ def plan_session_auphonic_offset(
     # Equal durations already produce no offset targets. Local multitrack
     # recorder imports can take that path without Cozytrack metadata.
     needs_offsets = len({item.duration_seconds for item in asset_durations}) > 1
-    if len(asset_durations) > 2 and needs_offsets:
+    if require_start_times or (len(asset_durations) > 2 and needs_offsets):
         topology = _load_cozytrack_offset_topology(
             config=config,
             session=session,
@@ -1718,11 +1880,41 @@ def plan_session_auphonic_offset(
         created_at_by_source_id = topology.created_at_by_source_id
 
     reference = max(asset_durations, key=lambda item: item.duration_seconds)
-    if created_at_by_source_id:
+    return OffsetTiming(
+        asset_durations=asset_durations,
+        reference=reference,
+        local_assets=local_assets,
+        created_at_by_source_id=created_at_by_source_id,
+    )
+
+
+def plan_session_auphonic_offset(
+    *,
+    config: AppConfig,
+    runtime_paths: RuntimePaths,
+    db_file: str,
+    session: SessionRecord,
+    client: Optional[AuphonicClientProtocol] = None,
+    cozytrack_client: Optional[CozytrackClientProtocol] = None,
+    duration_probe: DurationProbe = probe_audio_duration_from_packets,
+) -> AuphonicOffsetPlan:
+    timing = load_offset_timing(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=db_file,
+        session=session,
+        cozytrack_client=cozytrack_client,
+        duration_probe=duration_probe,
+    )
+    asset_durations = timing.asset_durations
+    local_assets = timing.local_assets
+    reference = timing.reference
+    if timing.created_at_by_source_id:
         _validate_offset_timing_against_created_at(
+            session_uid=session.session_uid,
             asset_durations=asset_durations,
             reference=reference,
-            created_at_by_source_id=created_at_by_source_id,
+            created_at_by_source_id=timing.created_at_by_source_id,
         )
 
     client = client or AuphonicClient(config)
@@ -1734,16 +1926,21 @@ def plan_session_auphonic_offset(
     # Cozytrack starts each track's recorder sequentially and stops them all
     # together, so every shorter track — additional host-local channels
     # included — started late by exactly its duration shortfall against the
-    # reference. Only the reference stays at zero.
+    # reference. Only the reference stays at zero. A track that should sit at
+    # zero but still carries an offset from an earlier plan (e.g. a drift
+    # correction made it the new reference) is reset to zero.
     for item in asset_durations:
         if item is reference:
-            continue
-        offset_decimal = Decimal(str(reference.duration_seconds)) - Decimal(
-            str(item.duration_seconds)
-        )
+            offset_decimal = Decimal(0)
+        else:
+            offset_decimal = Decimal(str(reference.duration_seconds)) - Decimal(
+                str(item.duration_seconds)
+            )
         if offset_decimal == 0:
-            aligned_assets.append(item.asset)
-            continue
+            if not _has_stale_offset(inspected_tracks, item.asset):
+                if item is not reference:
+                    aligned_assets.append(item.asset)
+                continue
         target_track = _find_multi_input_track_for_asset(
             inspected_tracks, item.asset
         )
@@ -2110,6 +2307,24 @@ def _find_multi_input_track_for_asset(
     raise AuphonicError(
         f"Ambiguous Auphonic track match for {asset.filename}; inspected tracks: {inspected}"
     )
+
+
+def _has_stale_offset(
+    multi_input_files: List[Dict], asset: MediaArtifactRecord
+) -> bool:
+    """True when this asset's Auphonic slot carries a nonzero offset."""
+    target_basename = asset.filename.lower()
+    matches = [
+        track
+        for track in multi_input_files
+        if _input_file_basename(track.get("input_file")).lower() == target_basename
+    ]
+    if len(matches) != 1:
+        return False
+    try:
+        return float(matches[0].get("offset") or 0) != 0
+    except (TypeError, ValueError):
+        return False
 
 
 def _find_multi_input_track_by_id(

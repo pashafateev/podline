@@ -18,6 +18,9 @@ class SessionStatus(str, Enum):
 
 class ArtifactKind(str, Enum):
     RAW_TRACK = "raw_track"
+    # A raw track re-timed to undo recorder clock drift. Same role as the raw
+    # track it replaces; the raw track itself is kept unchanged.
+    RAW_TRACK_CORRECTED = "raw_track_corrected"
     PRE_EDIT_MASTER = "pre_edit_master"
     PRE_EDIT_STEM = "pre_edit_stem"
     TRANSCRIPT = "transcript"

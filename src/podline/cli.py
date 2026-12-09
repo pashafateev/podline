@@ -38,6 +38,12 @@ from podline.cozytrack.ingest import (
     list_ready_sessions_for_ingest,
 )
 from podline.db import initialize_database
+from podline.drift_correction import (
+    apply_drift_corrections,
+    ensure_corrected_track,
+    plan_drift_correction,
+    preview_drift_correction,
+)
 from podline.episode_meta import (
     EpisodeMetaError,
     generate_episode_metadata,
@@ -1379,6 +1385,18 @@ def auphonic_offset_command(
         "--apply",
         help="Apply the computed offset to the prepared Auphonic production.",
     ),
+    correct_drift: Optional[List[str]] = typer.Option(
+        None,
+        "--correct-drift",
+        metavar="FILENAME",
+        help=(
+            "Stretch this track (e.g. Tr3.webm) so it runs from its Cozytrack "
+            "start to the common stop. Repeat for several drifting tracks. "
+            "Without --apply: render it and before/after listening clips "
+            "locally, uploading nothing. With --apply: upload it, point its "
+            "Auphonic track at it, set offsets."
+        ),
+    ),
     debug: bool = typer.Option(False, "--debug", help="Enable debug logging."),
     config: Optional[Path] = typer.Option(
         None, "--config", help="Path to config.yaml, or personal for ~/podline-personal/config.yaml."
@@ -1394,6 +1412,12 @@ def auphonic_offset_command(
         )
         raise typer.Exit(code=1)
 
+    if correct_drift:
+        _run_drift_correction(
+            loaded_config, runtime_paths, logger, session, correct_drift, apply
+        )
+        return
+
     try:
         result = offset_session_auphonic_production(
             config=loaded_config,
@@ -1407,6 +1431,144 @@ def auphonic_offset_command(
         typer.echo(f"Auphonic error: {exc}")
         raise typer.Exit(code=1)
 
+    _print_offset_result(session, result)
+
+
+def _run_drift_correction(
+    loaded_config, runtime_paths, logger, session, filenames: List[str], apply: bool
+) -> None:
+    def out_dir_for(plan) -> Path:
+        return (
+            workspace_path_for(runtime_paths, session.session_uid)
+            / "drift-check"
+            / Path(plan.diagnosis.asset.filename).stem
+        )
+
+    previews = []
+    try:
+        plans = [
+            plan_drift_correction(
+                config=loaded_config,
+                runtime_paths=runtime_paths,
+                db_file=runtime_paths.db_file,
+                session=session,
+                filename=filename,
+            )
+            for filename in filenames
+        ]
+        if apply:
+            corrections = [
+                (
+                    plan,
+                    ensure_corrected_track(
+                        config=loaded_config,
+                        runtime_paths=runtime_paths,
+                        plan=plan,
+                        out_dir=out_dir_for(plan),
+                    ),
+                )
+                for plan in plans
+            ]
+            result = apply_drift_corrections(
+                config=loaded_config,
+                runtime_paths=runtime_paths,
+                db_file=runtime_paths.db_file,
+                session=session,
+                corrections=corrections,
+            )
+        else:
+            previews = [
+                preview_drift_correction(
+                    config=loaded_config,
+                    runtime_paths=runtime_paths,
+                    plan=plan,
+                    out_dir=out_dir_for(plan),
+                )
+                for plan in plans
+            ]
+    except (AuphonicError, ArtifactError) as exc:
+        logger.error("Drift correction failed for %s: %s", session.session_uid, exc)
+        typer.echo(f"Drift correction error: {exc}")
+        raise typer.Exit(code=1)
+
+    _print_header(
+        "Drift Correction Applied" if apply else "Drift Correction Preview"
+    )
+    for index, plan in enumerate(plans):
+        diagnosis = plan.diagnosis
+        direction = "short" if diagnosis.lost_seconds > 0 else "long"
+        _print_section(
+            f"Drift: {diagnosis.asset.filename}",
+            [
+                ("track", f"{diagnosis.asset.filename}  role={diagnosis.asset.role}"),
+                ("reference", plan.reference.asset.filename),
+                ("off_by", f"{_format_seconds(abs(diagnosis.lost_seconds))}s {direction}"),
+                (
+                    "rate",
+                    f"{abs(diagnosis.ms_per_minute):.1f} ms/min ({abs(diagnosis.ppm):.0f} ppm)",
+                ),
+                ("start_offset", f"{_format_seconds(plan.start_offset_seconds)}s"),
+                ("stretch", f"x{plan.stretch_ratio:.6f}"),
+                (
+                    "length",
+                    f"{_format_seconds(diagnosis.duration_seconds)}s -> "
+                    f"{_format_seconds(plan.target_duration_seconds)}s",
+                ),
+            ],
+        )
+        if not apply:
+            preview = previews[index]
+            _print_section(
+                f"Check Clips: {diagnosis.asset.filename}",
+                [("folder", str(out_dir_for(plan)))]
+                + [
+                    (
+                        clip.before_path.stem.split("_")[0],
+                        f"{clip.before_path.name}  {clip.after_path.name}",
+                    )
+                    for clip in preview.clips
+                ],
+            )
+
+    if not apply:
+        flags = " ".join(f"--correct-drift {plan.diagnosis.asset.filename}" for plan in plans)
+        _print_section(
+            "Next Step",
+            [
+                (
+                    "listen",
+                    "The corrected track is on the right, "
+                    f"{plans[0].reference.asset.filename} in the centre, others "
+                    "on the left. 'before' should drift; every 'after' should "
+                    "stay in sync.",
+                ),
+                ("apply", f"pod auphonic-offset {session.session_uid} {flags} --apply"),
+                ("uploaded", "nothing"),
+            ],
+        )
+        return
+
+    _print_section(
+        "Corrected Tracks",
+        [
+            (
+                record.filename,
+                f"auphonic_track={track_id}  artifact={record.s3_uri}",
+            )
+            for record, track_id in zip(result.records, result.track_ids)
+        ]
+        + [
+            (
+                "raw_tracks",
+                ", ".join(plan.diagnosis.asset.filename for plan in plans)
+                + " kept unchanged",
+            )
+        ],
+    )
+    _print_offset_result(session, result.offset_result)
+
+
+def _print_offset_result(session, result) -> None:
     plan = result.plan
     _print_header("Auphonic Offset Applied" if result.applied else "Auphonic Offset Plan")
     _print_section(

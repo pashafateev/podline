@@ -242,6 +242,48 @@ def update_session_status(
         connection.commit()
 
 
+def register_media_artifacts_with_events(
+    db_file: str,
+    *,
+    session_uid: str,
+    artifacts: List[Dict],
+    details: List[str],
+    timestamp: str,
+) -> List[MediaArtifactRecord]:
+    """Register several artifacts and their history events atomically."""
+    with connect(db_file) as connection:
+        row = connection.execute(
+            "SELECT status FROM sessions WHERE session_uid = ?", (session_uid,)
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Session not found: {session_uid}")
+        status = row[0]
+        for artifact in artifacts:
+            _insert_media_artifact(
+                connection, session_uid=session_uid, timestamp=timestamp, **artifact
+            )
+        for detail in details:
+            connection.execute(
+                """
+                INSERT INTO events (session_uid, from_state, to_state, timestamp, detail)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (session_uid, status, status, timestamp, detail),
+            )
+        connection.commit()
+    records = []
+    for artifact in artifacts:
+        record = get_media_artifact(
+            db_file, session_uid, kind=artifact["kind"], role=artifact["role"]
+        )
+        if record is None:
+            raise RuntimeError(
+                f"Registered artifact disappeared: {artifact['kind']}/{artifact['role']}"
+            )
+        records.append(record)
+    return records
+
+
 def reconcile_artifact_roles(
     db_file: str,
     *,
@@ -261,6 +303,7 @@ def reconcile_artifact_roles(
         return
     items = sorted(role_updates.items())
     kind = ArtifactKind.RAW_TRACK.value
+    corrected_kind = ArtifactKind.RAW_TRACK_CORRECTED.value
     with connect(db_file) as connection:
         for index, (old_role, _new_role) in enumerate(items):
             placeholder = f"__reconcile_{index}__"
@@ -281,6 +324,15 @@ def reconcile_artifact_roles(
                 "UPDATE assets SET role = ? WHERE session_uid = ? AND role = ?",
                 (placeholder, session_uid, old_role),
             )
+            # Drift-corrected copies follow their raw track's role.
+            connection.execute(
+                """
+                UPDATE media_artifacts
+                SET role = ?, updated_at = ?
+                WHERE session_uid = ? AND kind = ? AND role = ?
+                """,
+                (placeholder, timestamp, session_uid, corrected_kind, old_role),
+            )
         for index, (_old_role, new_role) in enumerate(items):
             placeholder = f"__reconcile_{index}__"
             connection.execute(
@@ -294,6 +346,14 @@ def reconcile_artifact_roles(
             connection.execute(
                 "UPDATE assets SET role = ? WHERE session_uid = ? AND role = ?",
                 (new_role, session_uid, placeholder),
+            )
+            connection.execute(
+                """
+                UPDATE media_artifacts
+                SET role = ?
+                WHERE session_uid = ? AND kind = ? AND role = ?
+                """,
+                (new_role, session_uid, corrected_kind, placeholder),
             )
         connection.execute(
             """
