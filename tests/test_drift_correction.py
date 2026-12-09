@@ -1349,3 +1349,59 @@ def test_cached_render_is_redone_when_render_file_is_replaced(
 
     assert len(renders) == 2
     assert path.read_bytes() == b"genuine render"
+
+
+# ---- Fifth review follow-up ----
+
+
+class AttachIgnoredClient(FakeAuphonicClient):
+    """Accepts the attach request but keeps listing the raw input."""
+
+    def attach_service_input(self, production_id, track_id, service_id, input_key):
+        self.attachments.append((production_id, track_id, service_id, input_key))
+        return {"status_code": 200, "data": {}}
+
+
+def test_apply_verifies_auphonic_stored_the_corrected_input(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    moto_s3,
+    tmp_path,
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+    corrected = tmp_path / plan.corrected_filename
+    corrected.write_bytes(b"stretched audio")
+    client = AttachIgnoredClient()
+
+    with pytest.raises(AuphonicError, match="Remote 2 still lists Tr3.webm"):
+        apply_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            plan=plan,
+            corrected_path=corrected,
+            client=client,
+            cozytrack_client=cozytrack,
+            duration_probe=lambda path: 4626.522,
+        )
+
+    assert len(client.attachments) == 1
+    assert client.offset_updates == []
+    assert get_media_artifact(
+        runtime_paths.db_file, session.session_uid, kind="raw_track_corrected", role="guest2"
+    ) is None

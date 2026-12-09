@@ -36,6 +36,7 @@ from podline.auphonic import (
     DurationProbe,
     TrackDriftDiagnosis,
     _OFFSET_CREATED_AT_TOLERANCE_SECONDS,
+    _find_multi_input_track_by_id,
     _find_multi_input_track_for_asset,
     _input_file_basename,
     _validate_offset_production_state,
@@ -491,6 +492,20 @@ def apply_drift_corrections(
 
     for plan, _path, _duration, track_id, _sha, key, _uri in uploaded:
         client.attach_service_input(production_id, track_id, service_id, key)
+
+    # Confirm Auphonic stored each corrected input before Podline starts
+    # using it, so the two never silently disagree about which audio is live.
+    attached = inspect_production(config, production_id, client=client)
+    attached_tracks = attached.get("multi_input_files") or []
+    for _plan, corrected_path, _duration, track_id, _sha, _key, _uri in uploaded:
+        track = _find_multi_input_track_by_id(attached_tracks, track_id)
+        stored = _input_file_basename((track or {}).get("input_file"))
+        if stored.lower() != corrected_path.name.lower():
+            raise AuphonicError(
+                f"Auphonic track {track_id} still lists {stored or 'no input'} "
+                f"after attaching {corrected_path.name}; nothing was recorded "
+                "in Podline. Re-run the same command to retry."
+            )
 
     # One transaction: either every corrected track becomes active in Podline
     # or none does, so an interruption never strands a half-applied set.
