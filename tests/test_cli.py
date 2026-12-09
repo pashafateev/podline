@@ -1357,3 +1357,153 @@ def test_auphonic_prepare_survives_display_inspection_failure(
 
     assert "Auphonic Prepared" in result.stdout
     assert result.exit_code == 0
+
+
+def _drift_cli_setup(tmp_path: Path):
+    from podline.auphonic import AuphonicAssetDuration, TrackDriftDiagnosis
+    from podline.drift_correction import DriftCorrectionPlan
+
+    runtime_home = tmp_path / "runtime"
+    config_file = tmp_path / "config.yaml"
+    _write_config(config_file, runtime_home, tmp_path / "raw")
+    db_file = runtime_home / "state" / "state.db"
+    initialize_database(str(db_file))
+    with connect(str(db_file)) as connection:
+        connection.execute(
+            "INSERT INTO sessions (session_uid, source_path, fingerprint, status, auphonic_production_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("sd-drift", "/tmp/source", "fp", "auphonic_prepared", "prod-1", "2026", "2026"),
+        )
+        connection.commit()
+    tr1 = SimpleNamespace(filename="Tr1.webm", role="host1")
+    tr3 = SimpleNamespace(filename="Tr3.webm", role="guest2")
+    plan = DriftCorrectionPlan(
+        session_uid="sd-drift",
+        production_id="prod-1",
+        diagnosis=TrackDriftDiagnosis(
+            asset=tr3,
+            duration_seconds=4624.100,
+            duration_offset_seconds=4.634,
+            created_at_offset_seconds=2.212,
+            expected_duration_seconds=4626.522,
+        ),
+        reference=AuphonicAssetDuration(tr1, 4628.734),
+        other_diagnoses=[],
+    )
+    return config_file, plan
+
+
+def test_auphonic_offset_correct_drift_previews_without_uploading(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from podline.drift_correction import CheckClip, DriftPreviewResult
+
+    config_file, plan = _drift_cli_setup(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        cli_module, "plan_drift_correction",
+        lambda **kwargs: calls.append(("plan", kwargs["filename"])) or plan,
+    )
+
+    def fake_preview(**kwargs):
+        calls.append(("preview", kwargs["out_dir"].name))
+        out_dir = kwargs["out_dir"]
+        return DriftPreviewResult(
+            corrected_path=out_dir / "Tr3_drift_corrected.flac",
+            corrected_duration_seconds=4626.517,
+            clips=[
+                CheckClip(3303.0, out_dir / "55m03s_before.mp3", out_dir / "55m03s_after.mp3")
+            ],
+        )
+
+    monkeypatch.setattr(cli_module, "preview_drift_correction", fake_preview)
+    monkeypatch.setattr(
+        cli_module, "apply_drift_correction",
+        lambda **kwargs: pytest.fail("preview must not apply"),
+    )
+
+    result = runner.invoke(
+        app,
+        ["auphonic-offset", "sd-drift", "--correct-drift", "Tr3.webm", "--config", str(config_file)],
+    )
+
+    assert result.exit_code == 0, result.stdout
+    assert calls == [("plan", "Tr3.webm"), ("preview", "Tr3")]
+    assert "Drift Correction Preview" in result.stdout
+    assert "2.422s short" in result.stdout
+    assert "31.4 ms/min (524 ppm)" in result.stdout
+    assert "55m03s_before.mp3" in result.stdout
+    assert "--correct-drift Tr3.webm --apply" in result.stdout
+    assert "uploaded" in result.stdout and "nothing" in result.stdout
+
+
+def test_auphonic_offset_correct_drift_apply_uploads_and_sets_offsets(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config_file, plan = _drift_cli_setup(tmp_path)
+    tr2 = AssetRecord("guest1", "Tr2.webm", 9, "/tmp/Tr2.webm")
+    corrected = AssetRecord("guest2", "Tr3_drift_corrected.flac", 9, "/tmp/c.flac")
+    monkeypatch.setattr(cli_module, "plan_drift_correction", lambda **kwargs: plan)
+    monkeypatch.setattr(
+        cli_module, "ensure_corrected_track",
+        lambda **kwargs: kwargs["out_dir"] / "Tr3_drift_corrected.flac",
+    )
+    applied = {}
+
+    def fake_apply(**kwargs):
+        applied["path"] = kwargs["corrected_path"].name
+        return SimpleNamespace(
+            record=SimpleNamespace(s3_uri="s3://bucket/sessions/sd-drift/raw_track_corrected/x/Tr3_drift_corrected.flac"),
+            track_id="guest1",
+            offset_result=AuphonicOffsetResult(
+                plan=AuphonicOffsetPlan(
+                    production_id="prod-1",
+                    asset_durations=[],
+                    local_assets=[],
+                    reference_asset=plan.reference.asset,
+                    targets=[
+                        AuphonicOffsetTarget(tr2, "host2", "Tr2.webm", 1.292),
+                        AuphonicOffsetTarget(corrected, "guest1", "Tr3_drift_corrected.flac", 2.217),
+                    ],
+                    aligned_assets=[],
+                ),
+                applied=True,
+                track_states=[{"id": "guest1", "type": "multitrack", "input_file": "Tr3_drift_corrected.flac", "offset": 2.217}],
+            ),
+        )
+
+    monkeypatch.setattr(cli_module, "apply_drift_correction", fake_apply)
+
+    result = runner.invoke(
+        app,
+        ["auphonic-offset", "sd-drift", "--correct-drift", "Tr3.webm", "--apply", "--config", str(config_file)],
+    )
+
+    assert result.exit_code == 0, result.stdout
+    assert applied == {"path": "Tr3_drift_corrected.flac"}
+    assert "Drift Correction Applied" in result.stdout
+    assert "raw_track_corrected" in result.stdout
+    assert "Tr3.webm kept unchanged" in result.stdout
+    assert "Auphonic Offset Applied" in result.stdout
+    assert "2.217" in result.stdout
+
+
+def test_auphonic_offset_reports_drift_error_text(tmp_path: Path, monkeypatch) -> None:
+    from podline.auphonic import AuphonicDriftError
+
+    config_file, plan = _drift_cli_setup(tmp_path)
+
+    def fake_offset(**kwargs):
+        raise AuphonicDriftError(
+            "Tr3.webm is 2.422s shorter ... --correct-drift Tr3.webm",
+            diagnoses=[plan.diagnosis],
+            reference=plan.reference,
+        )
+
+    monkeypatch.setattr(cli_module, "offset_session_auphonic_production", fake_offset)
+
+    result = runner.invoke(
+        app, ["auphonic-offset", "sd-drift", "--config", str(config_file)]
+    )
+
+    assert result.exit_code == 1
+    assert "--correct-drift Tr3.webm" in result.stdout
