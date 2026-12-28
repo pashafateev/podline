@@ -730,6 +730,8 @@ def status(
     command = _next_command(step, session.session_uid, _config_arg(config))
     if command:
         next_items.append(("command", command))
+    for label, args in step.choices:
+        next_items.append((label, format_command(args, _config_arg(config))))
     _print_section("Next", next_items)
 
 
@@ -775,10 +777,25 @@ def next_command(
         )
         raise typer.Exit(code=1)
     session = _resolve_session_arg(runtime_paths, session_uid)
-    if session is None and session_uid != "latest" and not session_uid.startswith("@"):
-        # An already tracked recording, named by its Cozytrack id. Resume it
-        # as-is: re-ingesting would reconcile roles under a prepared production.
+    is_alias = session_uid == "latest" or session_uid.startswith("@")
+    named_by_cozytrack_id = False
+    if session is None and not is_alias:
+        # An already tracked recording, named by its Cozytrack id.
         session = get_session_by_cozytrack_id(runtime_paths.db_file, session_uid)
+        named_by_cozytrack_id = session is not None
+    # Ingest an untracked id. Also re-run it for a tracked recording that is
+    # still queued: ingest heals a partially registered session, and with no
+    # production yet its role reconciliation is safe. Once a production
+    # exists the session is resumed as-is.
+    needs_ingest = (
+        not is_alias
+        and master is None
+        and bool(loaded_config.cozytrack.api_key)
+        and (
+            session is None
+            or (named_by_cozytrack_id and session.status == "queued")
+        )
+    )
     if session is None and master is not None:
         # Never ingest on a run that could not use --master anyway.
         typer.echo(MASTER_NOT_EXPECTED)
@@ -786,13 +803,7 @@ def next_command(
             f"✖ Session not found: {session_uid}", fg=typer.colors.RED, bold=True
         )
         raise typer.Exit(code=1)
-    if (
-        session is None
-        and session_uid != "latest"
-        and not session_uid.startswith("@")
-        and loaded_config.cozytrack.api_key
-    ):
-        # Not a tracked session: treat the argument as a Cozytrack session id.
+    if needs_ingest:
         try:
             session = cozytrack_ingest_session(
                 config=loaded_config,
@@ -823,6 +834,8 @@ def next_command(
         command = _next_command(step, uid, config_arg)
         if command:
             typer.echo(f"{label}: {command}")
+        for choice, args in step.choices:
+            typer.echo(f"{choice}: {format_command(args, config_arg)}")
 
     def show_stopped(error: str, step) -> None:
         # After a failure, name the manual command for the saved state; `pod

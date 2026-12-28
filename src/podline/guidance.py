@@ -16,6 +16,8 @@ class NextStep:
     action: str
     reason: str
     manual: Tuple[str, ...] = ()
+    # For a stop where the operator must pick: (label, pod arguments) pairs.
+    choices: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
 
 
 def next_step(db_file: str, session: SessionRecord) -> NextStep:
@@ -130,6 +132,26 @@ def _post_edit_step(db_file: str, session: SessionRecord) -> NextStep:
         and bool(transcript.source_id)
         and transcript.source_id != session.auphonic_production_id
     )
+    has_metadata = episode is not None and bool(episode.title and episode.description)
+    if not refreshed and has_metadata and not session.transcript_refresh_production_id:
+        # A refresh deletes the saved title and description. They were made by
+        # hand or by an earlier run, so never discard them unprompted.
+        return NextStep(
+            "blocked",
+            "A title and description are already saved, but the transcript was "
+            "not refreshed from the final master.",
+            (),
+            (
+                (
+                    "Refresh the transcript (discards the saved title and description)",
+                    ("transcript-refresh", uid),
+                ),
+                (
+                    "Keep them and create the draft with the current transcript",
+                    ("podbean-draft", uid),
+                ),
+            ),
+        )
     if not refreshed:
         return NextStep(
             "refresh",

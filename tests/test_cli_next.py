@@ -528,3 +528,51 @@ def test_interrupt_before_draft_step_has_no_podbean_warning(harness):
 
     assert result.exit_code == 130
     assert "Check Podbean" not in result.stdout
+
+
+def test_blocked_step_with_choices_prints_each_command(harness):
+    session = harness.seed("ready_for_draft")
+    blocked = NextStep(
+        "blocked",
+        "A title and description are already saved.",
+        (),
+        (
+            ("Refresh", ("transcript-refresh", session.session_uid)),
+            ("Keep", ("podbean-draft", session.session_uid)),
+        ),
+    )
+    harness.outcome = lambda s: AdvanceResult(session=s, step=blocked)
+
+    result = harness.invoke("next", "@1")
+
+    assert result.exit_code == 1
+    assert (
+        f"Refresh: pod transcript-refresh {session.session_uid} --config {harness.quoted_config}"
+        in result.stdout
+    )
+    assert f"Keep: pod podbean-draft {session.session_uid} --config" in result.stdout
+
+
+def test_queued_session_named_by_cozytrack_id_still_goes_through_ingest(harness, ingest):
+    """Ingest heals a partially registered recording; before a production
+    exists that is safe and must not be skipped."""
+    harness.seed("queued", session_uid="session-from-cozytrack", cozytrack_session_id="ct-abc123")
+    seeded = get_session(harness.paths.db_file, "session-from-cozytrack")
+    ingest_calls = ingest
+    harness.seed = lambda *a, **kw: seeded
+
+    harness.invoke("next", "ct-abc123")
+
+    assert ingest_calls[0]["cozytrack_session_id"] == "ct-abc123"
+    assert harness.calls[0]["session"].session_uid == "session-from-cozytrack"
+
+
+def test_master_with_queued_cozytrack_session_is_rejected_without_ingest(harness, ingest):
+    harness.seed("queued", cozytrack_session_id="ct-abc123")
+
+    result = harness.invoke("next", "ct-abc123", "--master", "ep52")
+
+    assert result.exit_code == 1
+    assert "--master is only accepted" in result.stdout
+    assert ingest == []
+    assert harness.calls == []

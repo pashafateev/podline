@@ -251,3 +251,49 @@ def test_fresh_prepare_after_reset_needs_offsets_again(
     step = next_step(paths.db_file, session)
 
     assert step.manual == ("auphonic-offset", session.session_uid, "--apply")
+
+
+def test_existing_metadata_is_not_discarded_by_an_automatic_refresh(
+    paths, session_factory, artifact_registrar, tmp_path
+):
+    """Refreshing the transcript deletes the saved title and description, so
+    with metadata already present the operator must choose."""
+    session = session_factory(
+        paths.db_file, status="ready_for_draft", auphonic_production_id="prod-1"
+    )
+    _transcript(artifact_registrar, paths, tmp_path, session, "prod-1")
+    upsert_episode_metadata(
+        paths.db_file, session_uid=session.session_uid, title="Mine", description="Kept"
+    )
+
+    step = next_step(paths.db_file, session)
+
+    assert step.action == "blocked"
+    assert step.manual == ()
+    assert dict(step.choices) == {
+        "Refresh the transcript (discards the saved title and description)": (
+            "transcript-refresh",
+            session.session_uid,
+        ),
+        "Keep them and create the draft with the current transcript": (
+            "podbean-draft",
+            session.session_uid,
+        ),
+    }
+
+
+def test_refresh_in_flight_resumes_even_with_metadata(
+    paths, session_factory, artifact_registrar, tmp_path
+):
+    session = session_factory(
+        paths.db_file,
+        status="ready_for_draft",
+        auphonic_production_id="prod-1",
+        transcript_refresh_production_id="prod-refresh",
+    )
+    _transcript(artifact_registrar, paths, tmp_path, session, "prod-1")
+    upsert_episode_metadata(
+        paths.db_file, session_uid=session.session_uid, title="T", description="D"
+    )
+
+    assert next_step(paths.db_file, session).action == "refresh"
