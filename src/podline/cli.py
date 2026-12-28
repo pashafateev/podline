@@ -762,6 +762,32 @@ def next_command(
     loaded_config, runtime_paths, logger = _bootstrap(config_path, debug=debug)
     config_arg = _config_arg(config)
     session = _resolve_session_arg(runtime_paths, session_uid)
+    if (
+        session is None
+        and session_uid != "latest"
+        and not session_uid.startswith("@")
+        and loaded_config.cozytrack.api_key
+    ):
+        # Not a tracked session: treat the argument as a Cozytrack session id.
+        try:
+            session = cozytrack_ingest_session(
+                config=loaded_config,
+                runtime_paths=runtime_paths,
+                db_file=runtime_paths.db_file,
+                cozytrack_session_id=session_uid,
+                name_override=None,
+                excluded_track_selectors=[],
+                logger=logger,
+            )
+        except (CozytrackError, CozytrackIngestError) as exc:
+            logger.error("Cozytrack ingest failed for %s: %s", session_uid, exc)
+            typer.echo(f"Stopped: {exc}")
+            manual = format_command(("ct-ingest", session_uid, "--list-tracks"), config_arg)
+            typer.echo(f"Run manually: {manual}")
+            raise typer.Exit(code=1)
+        typer.echo(
+            f"→ Ingested Cozytrack session {session_uid} as {session.session_uid}"
+        )
     if session is None:
         typer.secho(
             f"✖ Session not found: {session_uid}", fg=typer.colors.RED, bold=True

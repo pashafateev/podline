@@ -269,3 +269,72 @@ def test_status_points_at_next_for_post_edit_steps(harness):
     result = harness.invoke("status", "@1")
 
     assert f"pod next {session.session_uid} --config" in result.stdout
+
+
+@pytest.fixture
+def ingest(harness, monkeypatch):
+    """Cozytrack configured; `cozytrack_ingest_session` replaced by a recorder."""
+    harness.config = replace(
+        harness.config, cozytrack=replace(harness.config.cozytrack, api_key="key")
+    )
+    calls = []
+
+    def fake_ingest(**kwargs):
+        calls.append(kwargs)
+        if harness.ingest_error is not None:
+            raise harness.ingest_error
+        return harness.seed("queued", session_uid="session-from-cozytrack")
+
+    harness.ingest_error = None
+    monkeypatch.setattr(cli, "cozytrack_ingest_session", fake_ingest)
+    return calls
+
+
+def test_next_ingests_unknown_id_then_advances(harness, ingest):
+    result = harness.invoke("next", "ct-abc123")
+
+    assert ingest[0]["cozytrack_session_id"] == "ct-abc123"
+    assert ingest[0]["excluded_track_selectors"] == []
+    assert harness.calls[0]["session"].session_uid == "session-from-cozytrack"
+    assert "Ingested Cozytrack session ct-abc123 as session-from-cozytrack" in result.stdout
+
+
+@pytest.mark.parametrize("arg", ["@9", "latest"])
+def test_next_does_not_ingest_for_index_or_latest(harness, ingest, arg):
+    result = harness.invoke("next", arg)
+
+    assert result.exit_code == 1
+    assert "Session not found" in result.stdout
+    assert ingest == []
+
+
+def test_next_ingest_failure_points_at_list_tracks(harness, ingest):
+    from podline.cozytrack.ingest import CozytrackIngestError
+
+    harness.ingest_error = CozytrackIngestError("too many active tracks")
+
+    result = harness.invoke("next", "ct-abc123")
+
+    assert result.exit_code == 1
+    assert "Stopped: too many active tracks" in result.stdout
+    assert "pod ct-ingest ct-abc123 --list-tracks --config" in result.stdout
+    assert harness.calls == []
+
+
+def test_next_without_cozytrack_key_reports_not_found(harness, monkeypatch):
+    called = []
+    monkeypatch.setattr(cli, "cozytrack_ingest_session", lambda **kw: called.append(kw))
+
+    result = harness.invoke("next", "ct-abc123")
+
+    assert result.exit_code == 1
+    assert "Session not found" in result.stdout
+    assert called == []
+
+
+def test_next_with_known_session_does_not_ingest(harness, ingest):
+    harness.seed("queued")
+
+    harness.invoke("next", "session-test-1")
+
+    assert ingest == []
