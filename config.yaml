@@ -42,3 +42,6 @@ episode_metadata:
   feed_url: https://feed.podbean.com/sexdrunks/feed.xml
   feed_timeout_seconds: 5
   title_history_limit: 20
+workflow:
+  # true: `pod next` stops at the Auphonic edit page before paid rendering
+  preview_before_render: false

@@ -230,3 +230,51 @@ def test_load_config_accepts_safe_download_subdir(tmp_path: Path) -> None:
 
     config = load_config(config_file)
     assert config.cozytrack.download_subdir == "cozytrack"
+
+
+def _minimal_config(tmp_path: Path, extra: str = "") -> Path:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        """
+runtime_home: /tmp/podline
+paths:
+  raw_root: /tmp/raw
+  deliverables_root: /tmp/deliverables
+polling:
+  interval_seconds: 30
+notifications:
+  enabled: true
+auphonic:
+  enabled: false
+  api_key: ""
+  base_url: https://auphonic.example/api
+  request_timeout_seconds: 600
+  poll_interval_seconds: 10
+  max_poll_attempts: 180
+  preset_ids: {}
+podbean:
+  enabled: false
+  client_id: ""
+  client_secret: ""
+  base_url: https://api.podbean.example/v1
+  podcast_id: ""
+""".strip()
+        + "\n"
+        + extra,
+        encoding="utf-8",
+    )
+    return config_file
+
+
+def test_workflow_preview_defaults_false(tmp_path: Path) -> None:
+    config = load_config(_minimal_config(tmp_path))
+
+    assert config.workflow.preview_before_render is False
+
+
+def test_workflow_preview_read_from_yaml(tmp_path: Path) -> None:
+    config = load_config(
+        _minimal_config(tmp_path, "workflow:\n  preview_before_render: true\n")
+    )
+
+    assert config.workflow.preview_before_render is True

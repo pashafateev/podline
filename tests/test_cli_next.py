@@ -1,0 +1,217 @@
+import logging
+import shlex
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from podline import cli
+from podline.advance import AdvanceResult
+from podline.config import WorkflowConfig
+from podline.guidance import NextStep, next_step
+from podline.repository import get_session
+
+runner = CliRunner()
+
+
+@pytest.fixture
+def harness(tmp_path, app_config_factory, runtime_factory, session_factory, monkeypatch):
+    """A seeded runtime with `advance` replaced by a recorder.
+
+    `outcome` maps the session to the AdvanceResult the fake returns; by
+    default it reports the session's real next step and runs nothing.
+    """
+
+    class Harness:
+        def __init__(self) -> None:
+            self.config = app_config_factory(tmp_path)
+            self.paths = runtime_factory(self.config)
+            self.config_path = tmp_path / "show config.yaml"
+            self.config_path.touch()
+            self.calls = []
+            self.outcome = None
+            self.opened = []
+
+        def seed(self, status, **kwargs):
+            return session_factory(self.paths.db_file, status=status, **kwargs)
+
+        def invoke(self, command, *args):
+            return runner.invoke(
+                cli.app, [command, *args, "--config", str(self.config_path)]
+            )
+
+        @property
+        def quoted_config(self):
+            return shlex.quote(str(self.config_path))
+
+    h = Harness()
+
+    def fake_advance(**kwargs):
+        h.calls.append(kwargs)
+        session = get_session(h.paths.db_file, kwargs["session"].session_uid)
+        if h.outcome is not None:
+            return h.outcome(session)
+        return AdvanceResult(session=session, step=next_step(h.paths.db_file, session))
+
+    monkeypatch.setattr(
+        cli, "_bootstrap", lambda *a, **kw: (h.config, h.paths, logging.getLogger("t"))
+    )
+    monkeypatch.setattr(cli, "advance", fake_advance)
+    monkeypatch.setattr(
+        cli.webbrowser, "open", lambda url: h.opened.append(url) or True
+    )
+    return h
+
+
+def test_next_passes_config_default_for_preview(harness):
+    harness.config = replace(
+        harness.config, workflow=WorkflowConfig(preview_before_render=True)
+    )
+    harness.seed("queued")
+
+    harness.invoke("next", "@1")
+
+    assert harness.calls[0]["preview"] is True
+
+
+def test_next_defaults_to_no_preview(harness):
+    harness.seed("queued")
+
+    harness.invoke("next", "@1")
+
+    assert harness.calls[0]["preview"] is False
+
+
+def test_no_preview_flag_overrides_config(harness):
+    harness.config = replace(
+        harness.config, workflow=WorkflowConfig(preview_before_render=True)
+    )
+    harness.seed("queued")
+
+    harness.invoke("next", "@1", "--no-preview")
+
+    assert harness.calls[0]["preview"] is False
+
+
+def test_preview_flag_overrides_config(harness):
+    harness.seed("queued")
+
+    harness.invoke("next", "@1", "--preview")
+
+    assert harness.calls[0]["preview"] is True
+
+
+def test_next_prints_workspace_at_edit_stop(harness):
+    session = harness.seed("waiting_for_finalize")
+
+    result = harness.invoke("next", "@1")
+
+    assert result.exit_code == 0, result.output
+    workspace = Path(harness.paths.workspaces_dir) / session.session_uid
+    assert str(workspace) in result.stdout
+    assert f"pod next {session.session_uid} --master EXPORT" in result.stdout
+    assert harness.quoted_config in result.stdout
+
+
+def test_next_opens_preview_and_prints_next(harness):
+    session = harness.seed("auphonic_previewed", auphonic_production_id="prod-1")
+    harness.outcome = lambda s: AdvanceResult(
+        session=s,
+        step=next_step(harness.paths.db_file, s),
+        preview_url="https://example.test/edit/prod-1",
+    )
+
+    result = harness.invoke("next", "@1", "--preview")
+
+    assert result.exit_code == 0, result.output
+    assert harness.opened == ["https://example.test/edit/prod-1"]
+    assert "https://example.test/edit/prod-1" in result.stdout
+    assert f"pod next {session.session_uid} --config" in result.stdout
+
+
+def test_next_failure_prints_manual_command(harness):
+    session = harness.seed("failed")
+    harness.outcome = lambda s: AdvanceResult(
+        session=s,
+        step=next_step(harness.paths.db_file, s),
+        error="boom",
+        failed_step=NextStep("pre_render", "x", ("auphonic-offset", s.session_uid)),
+    )
+
+    result = harness.invoke("next", "@1")
+
+    assert result.exit_code == 1
+    assert "Stopped: boom" in result.stdout
+    assert (
+        f"pod status {session.session_uid} --config {harness.quoted_config}"
+        in result.stdout
+    )
+
+
+def test_next_blocked_session_exits_nonzero_with_manual_command(harness):
+    session = harness.seed("auphonic_started", auphonic_production_id="prod-1")
+
+    result = harness.invoke("next", "@1")
+
+    assert result.exit_code == 1
+    assert f"pod auphonic-sync --session {session.session_uid}" in result.stdout
+
+
+def test_master_rejected_outside_edit_stop(harness):
+    harness.seed("queued")
+
+    result = harness.invoke("next", "@1", "--master", "ep52")
+
+    assert result.exit_code == 1
+    assert (
+        "--master is only accepted while the session is waiting for the edited mix."
+        in result.stdout
+    )
+    assert harness.calls == []
+
+
+def test_next_unknown_session(harness):
+    result = harness.invoke("next", "@4")
+
+    assert result.exit_code == 1
+    assert "Session not found" in result.stdout
+    assert harness.calls == []
+
+
+def test_status_prints_next_step(harness):
+    session = harness.seed("queued")
+
+    result = harness.invoke("status", "@1")
+
+    assert result.exit_code == 0, result.output
+    assert (
+        f"pod next {session.session_uid} --config {harness.quoted_config}"
+        in result.stdout
+    )
+
+
+def test_status_prints_manual_command_when_blocked(harness):
+    session = harness.seed("auphonic_started", auphonic_production_id="prod-1")
+
+    result = harness.invoke("status", "@1")
+
+    assert result.exit_code == 0, result.output
+    assert f"pod auphonic-sync --session {session.session_uid}" in result.stdout
+
+
+def test_status_at_edit_stop_points_at_next_with_master(harness):
+    session = harness.seed("waiting_for_finalize")
+
+    result = harness.invoke("status", "@1")
+
+    assert f"pod next {session.session_uid} --master EXPORT" in result.stdout
+
+
+def test_status_done_has_no_command(harness):
+    harness.seed("draft_created")
+
+    result = harness.invoke("status", "@1")
+
+    assert "Review the unpublished draft" in result.stdout
+    assert "pod next" not in result.stdout

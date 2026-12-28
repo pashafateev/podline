@@ -23,7 +23,8 @@ from podline.models import ArtifactKind, RuntimePaths, SessionRecord
 from podline.repository import get_session, list_media_artifacts
 
 _STEP_ERRORS = (AuphonicError, ArtifactError)
-_RUNNABLE = frozenset({"prepare", "pre_render", "render"})
+# Actions `advance` carries out itself; everything else is a stop.
+RUNNABLE_ACTIONS = frozenset({"prepare", "pre_render", "render"})
 
 
 @dataclass(frozen=True)
@@ -63,7 +64,7 @@ def advance(
     while True:
         session = current()
         step = next_step(db_file, session)
-        if step.action not in _RUNNABLE:
+        if step.action not in RUNNABLE_ACTIONS:
             return AdvanceResult(session=session, step=step)
         if step.action == previous_action:
             return AdvanceResult(

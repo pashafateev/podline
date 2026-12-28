@@ -10,12 +10,6 @@ from typing import Optional, Sequence, Tuple
 from podline.models import ArtifactKind, SessionRecord, SessionStatus
 from podline.repository import get_episode, get_media_artifact
 
-# Actions ``pod next`` can carry out itself.
-RUNNABLE_ACTIONS = frozenset(
-    {"prepare", "pre_render", "render", "refresh", "metadata", "draft"}
-)
-
-
 @dataclass(frozen=True)
 class NextStep:
     action: str

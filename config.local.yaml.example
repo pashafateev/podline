@@ -33,3 +33,6 @@ storage:
   # AWS named profile with long-term keys (scripts/setup_iam_users.sh
   # creates the scoped 'podline' user). Empty uses the default chain.
   profile: podline
+workflow:
+  # true: `pod next` stops at the Auphonic edit page before paid rendering
+  preview_before_render: false

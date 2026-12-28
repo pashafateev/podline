@@ -5,6 +5,7 @@ import webbrowser
 
 import typer
 
+from podline.advance import RUNNABLE_ACTIONS, advance
 from podline.artifacts import (
     ArtifactError,
     apply_workspace_cleanup,
@@ -47,6 +48,7 @@ from podline.finalize import (
     finalize_session,
     get_episode_metadata,
 )
+from podline.guidance import format_command, next_step
 from podline.health import read_health_snapshot, write_health_snapshot
 from podline.ingest import IngestError, import_local_folder
 from podline.logging_setup import configure_logging
@@ -685,6 +687,125 @@ def status(
                 ),
             ],
         )
+
+    step = next_step(runtime_paths.db_file, session)
+    next_items = [("next", step.reason)]
+    command = _next_command(step, session.session_uid, _config_arg(config))
+    if command:
+        next_items.append(("command", command))
+    _print_section("Next", next_items)
+
+
+def _config_arg(config: Optional[Path]) -> Optional[str]:
+    return str(config) if config is not None else None
+
+
+def _next_command(step, session_uid: str, config_arg: Optional[str]) -> Optional[str]:
+    """The command that moves the session on: `pod next` when it can, else manual."""
+    if step.action in RUNNABLE_ACTIONS:
+        return format_command(("next", session_uid), config_arg)
+    if step.action == "await_master":
+        return format_command(("next", session_uid, "--master", "EXPORT"), config_arg)
+    if step.manual:
+        return format_command(step.manual, config_arg)
+    return None
+
+
+@app.command("next")
+def next_command(
+    session_uid: str,
+    preview: Optional[bool] = typer.Option(
+        None,
+        "--preview/--no-preview",
+        help="Stop at the Auphonic edit page before rendering. Defaults to workflow.preview_before_render.",
+    ),
+    master: Optional[Path] = typer.Option(
+        None, "--master", help="Finished export or episode shortcut, once editing is done."
+    ),
+    debug: bool = typer.Option(False, "--debug", help="Enable debug logging."),
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Path to config.yaml, or personal for ~/podline-personal/config.yaml."
+    ),
+) -> None:
+    """Run every automatic step until you are needed."""
+    config_path = _resolve_config_path(config)
+    loaded_config, runtime_paths, logger = _bootstrap(config_path, debug=debug)
+    config_arg = _config_arg(config)
+    session = _resolve_session_arg(runtime_paths, session_uid)
+    if session is None:
+        typer.secho(
+            f"✖ Session not found: {session_uid}", fg=typer.colors.RED, bold=True
+        )
+        raise typer.Exit(code=1)
+    uid = session.session_uid
+
+    def show_command(label: str, step) -> None:
+        command = _next_command(step, uid, config_arg)
+        if command:
+            typer.echo(f"{label}: {command}")
+
+    master_path = None
+    if master is not None:
+        if session.status != "waiting_for_finalize":
+            typer.echo(
+                "--master is only accepted while the session is waiting for the edited mix."
+            )
+            step = next_step(runtime_paths.db_file, session)
+            typer.echo(step.reason)
+            show_command("Next", step)
+            raise typer.Exit(code=1)
+        try:
+            master_path = _resolve_finalize_master(
+                loaded_config, master, workspace_dir=workspace_path_for(runtime_paths, uid)
+            )
+        except FinalizeError as exc:
+            typer.echo(f"Stopped: {exc}")
+            raise typer.Exit(code=1)
+
+    if preview is None:
+        preview = loaded_config.workflow.preview_before_render
+
+    try:
+        result = advance(
+            config=loaded_config,
+            runtime_paths=runtime_paths,
+            session=session,
+            preview=preview,
+            master_path=master_path,
+            logger=logger,
+            on_step=lambda step: typer.echo(f"→ {step.reason}"),
+        )
+    except KeyboardInterrupt:
+        typer.echo(f"Interrupted. Check: {format_command(('status', uid), config_arg)}")
+        raise typer.Exit(code=130)
+
+    step = result.step
+    if result.error:
+        logger.error("pod next stopped for %s: %s", uid, result.error)
+        typer.echo(f"Stopped: {result.error}")
+        show_command("Run manually", step)
+        raise typer.Exit(code=1)
+
+    _print_header("Next")
+    _print_key_values(
+        [("session_uid", uid), ("status", _format_status(result.session.status))]
+    )
+    if result.preview_url:
+        webbrowser.open(result.preview_url)
+        typer.echo(f"Preview: {result.preview_url}")
+        typer.echo("Check the tracks and offsets, then render.")
+        show_command("Next", step)
+        return
+    if step.action == "await_master":
+        typer.echo(f"Workspace: {workspace_path_for(runtime_paths, uid)}")
+        typer.echo(step.reason)
+        show_command("Next", step)
+        return
+    typer.echo(step.reason)
+    if step.action == "done":
+        return
+    show_command("Run manually", step)
+    raise typer.Exit(code=1)
 
 
 @app.command()

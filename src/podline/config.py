@@ -72,6 +72,12 @@ class EpisodeMetadataConfig:
 
 
 @dataclass(frozen=True)
+class WorkflowConfig:
+    # When true, `pod next` stops at the Auphonic edit page before rendering.
+    preview_before_render: bool = False
+
+
+@dataclass(frozen=True)
 class AppConfig:
     runtime_home: Path
     paths: PathsConfig
@@ -85,6 +91,7 @@ class AppConfig:
     episode_metadata: EpisodeMetadataConfig = field(
         default_factory=EpisodeMetadataConfig
     )
+    workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
 
 
 def load_config(config_path: Path) -> AppConfig:
@@ -136,6 +143,16 @@ def load_config(config_path: Path) -> AppConfig:
         storage=_load_storage_config(data),
         config_file=config_path,
         episode_metadata=_load_episode_metadata_config(data),
+        workflow=_load_workflow_config(data),
+    )
+
+
+def _load_workflow_config(data: Dict[str, Any]) -> WorkflowConfig:
+    section = data.get("workflow") or {}
+    if not isinstance(section, dict):
+        section = {}
+    return WorkflowConfig(
+        preview_before_render=bool(section.get("preview_before_render", False)),
     )
 
 
