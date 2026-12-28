@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import yaml
 
@@ -87,21 +87,80 @@ class AppConfig:
     )
 
 
-def load_config(config_path: Path) -> AppConfig:
+def default_config_path() -> Path:
+    user_config = Path.home() / ".config" / "podline" / "config.yaml"
+    if user_config.exists() or user_config.with_name("config.local.yaml").exists():
+        return user_config
+    legacy_config = Path.home() / "podline" / "config.yaml"
+    if legacy_config.is_file():
+        return legacy_config
+    return user_config
+
+
+def _default_config_data(runtime_home: Path) -> Dict[str, Any]:
+    return {
+        "runtime_home": str(runtime_home),
+        "paths": {
+            "raw_root": str(runtime_home / "recordings"),
+            "deliverables_root": str(runtime_home / "deliverables"),
+        },
+        "polling": {"interval_seconds": 30},
+        "notifications": {"enabled": False},
+        "auphonic": {
+            "enabled": False,
+            "api_key": "",
+            "base_url": "https://auphonic.com/api",
+            "request_timeout_seconds": 600,
+            "poll_interval_seconds": 10,
+            "max_poll_attempts": 180,
+            "preset_ids": {
+                "transcript_refresh": "",
+                "speakers_2": "",
+                "speakers_3": "",
+                "speakers_4": "",
+            },
+        },
+        "podbean": {
+            "enabled": False,
+            "client_id": "",
+            "client_secret": "",
+            "base_url": "https://api.podbean.com/v1",
+            "podcast_id": "",
+        },
+    }
+
+
+def _read_config_data(config_path: Path) -> Dict[str, Any]:
     with config_path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
+        data = yaml.safe_load(handle)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Config must contain a YAML mapping: {config_path}")
+    return data
+
+
+def load_config(config_path: Optional[Path] = None) -> AppConfig:
+    explicit = config_path is not None
+    config_path = (
+        config_path.expanduser().resolve() if explicit else default_config_path()
+    )
+    data = _read_config_data(config_path) if explicit or config_path.exists() else {}
 
     local_config_path = config_path.with_name("config.local.yaml")
     if local_config_path.exists():
-        with local_config_path.open("r", encoding="utf-8") as handle:
-            local_data = yaml.safe_load(handle) or {}
-        data = _deep_merge(data, local_data)
+        data = _deep_merge(data, _read_config_data(local_config_path))
+
+    runtime_home = Path(data.get("runtime_home", Path.home() / "podline")).expanduser()
+    data = _deep_merge(_default_config_data(runtime_home), data)
 
     return AppConfig(
-        runtime_home=Path(_require(data, "runtime_home")),
+        runtime_home=runtime_home,
         paths=PathsConfig(
-            raw_root=Path(_require_nested(data, "paths", "raw_root")),
-            deliverables_root=Path(_require_nested(data, "paths", "deliverables_root")),
+            raw_root=Path(_require_nested(data, "paths", "raw_root")).expanduser(),
+            deliverables_root=Path(
+                _require_nested(data, "paths", "deliverables_root")
+            ).expanduser(),
         ),
         polling=PollingConfig(
             interval_seconds=int(_require_nested(data, "polling", "interval_seconds")),

@@ -4,6 +4,7 @@ from typing import List, Optional
 import webbrowser
 
 import typer
+import yaml
 
 from podline.artifacts import (
     ArtifactError,
@@ -185,7 +186,7 @@ def _print_session_table(sessions, *, full: bool = False) -> None:
         _print_session_summary_row(session, index=index, full=full)
 
 
-def _resolve_config_path(config: Optional[Path]) -> Path:
+def _resolve_config_path(config: Optional[Path]) -> Optional[Path]:
     if config == Path("personal"):
         personal_config = Path.home() / "podline-personal" / "config.yaml"
         if not personal_config.is_file():
@@ -195,11 +196,20 @@ def _resolve_config_path(config: Optional[Path]) -> Path:
         return personal_config.resolve()
     if config is not None:
         return config.expanduser().resolve()
-    return (Path.home() / "podline" / "config.yaml").resolve()
+    return None
 
 
-def _bootstrap(config_path: Path, debug: bool = False):
-    loaded_config = load_config(config_path)
+def _load_cli_config(config_path: Optional[Path]):
+    try:
+        return load_config(config_path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise typer.BadParameter(
+            f"Could not load configuration: {exc}", param_hint="--config"
+        ) from exc
+
+
+def _bootstrap(config_path: Optional[Path], debug: bool = False):
+    loaded_config = _load_cli_config(config_path)
     runtime_paths = build_runtime_paths(loaded_config)
     ensure_runtime_dirs(runtime_paths)
     initialize_database(runtime_paths.db_file)
@@ -207,8 +217,8 @@ def _bootstrap(config_path: Path, debug: bool = False):
     return loaded_config, runtime_paths, logger
 
 
-def _reset_database_for_runtime(config_path: Path) -> tuple:
-    loaded_config = load_config(config_path)
+def _reset_database_for_runtime(config_path: Optional[Path]) -> tuple:
+    loaded_config = _load_cli_config(config_path)
     runtime_paths = build_runtime_paths(loaded_config)
     ensure_runtime_dirs(runtime_paths)
 
