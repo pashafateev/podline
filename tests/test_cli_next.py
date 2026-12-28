@@ -389,3 +389,47 @@ def test_master_with_untracked_id_is_rejected_before_ingest(harness, ingest):
     assert result.exit_code == 1
     assert "--master is only accepted" in result.stdout
     assert ingest == []
+
+
+def test_explicit_preview_flag_asks_to_stop_even_if_already_previewed(harness):
+    harness.seed("auphonic_previewed", auphonic_production_id="prod-1")
+
+    harness.invoke("next", "@1", "--preview")
+
+    assert harness.calls[0]["preview_again"] is True
+
+
+def test_configured_preview_default_does_not_hold_a_previewed_session(harness):
+    harness.config = replace(
+        harness.config, workflow=WorkflowConfig(preview_before_render=True)
+    )
+    harness.seed("auphonic_previewed", auphonic_production_id="prod-1")
+
+    harness.invoke("next", "@1")
+
+    assert harness.calls[0]["preview"] is True
+    assert harness.calls[0]["preview_again"] is False
+
+
+def test_next_resumes_tracked_session_by_cozytrack_id_without_ingest(harness, ingest):
+    session = harness.seed(
+        "auphonic_prepared", auphonic_production_id="prod-1", cozytrack_session_id="ct-abc123"
+    )
+
+    harness.invoke("next", "ct-abc123")
+
+    assert ingest == []
+    assert harness.calls[0]["session"].session_uid == session.session_uid
+
+
+def test_next_finalizes_tracked_session_by_cozytrack_id(harness, ingest):
+    session = harness.seed("waiting_for_finalize", cozytrack_session_id="ct-abc123")
+    workspace = Path(harness.paths.workspaces_dir) / session.session_uid
+    workspace.mkdir(parents=True)
+    export = workspace / "sexdrunks_ep52_master.mp3"
+    export.write_bytes(b"x")
+
+    result = harness.invoke("next", "ct-abc123", "--master", "ep52")
+
+    assert ingest == []
+    assert harness.calls[0]["master_path"] == export

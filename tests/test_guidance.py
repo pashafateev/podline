@@ -28,7 +28,6 @@ def _transcript(artifact_registrar, paths, tmp_path, session, source_id):
     "status,action,manual_head",
     [
         ("queued", "prepare", "auphonic-prepare"),
-        ("auphonic_prepared", "pre_render", "auphonic-offset"),
         ("auphonic_previewed", "render", "auphonic-start"),
         ("auphonic_started", "blocked", "auphonic-sync"),
         ("waiting_for_finalize", "await_master", "finalize"),
@@ -173,3 +172,82 @@ def test_format_command_without_config():
     assert format_command(("auphonic-sync", "--session", "abc")) == (
         "pod auphonic-sync --session abc"
     )
+
+
+def _raw_tracks(artifact_registrar, paths, tmp_path, session, count):
+    for index in range(count):
+        path = tmp_path / f"track{index}.wav"
+        path.write_bytes(b"audio%d" % index)
+        artifact_registrar(
+            paths.db_file,
+            paths,
+            session_uid=session.session_uid,
+            kind="raw_track",
+            role=f"host{index + 1}",
+            path=path,
+        )
+
+
+def _event(paths, session, from_state, to_state):
+    with connect(paths.db_file) as connection:
+        connection.execute(
+            "INSERT INTO events (session_uid, from_state, to_state, timestamp, detail)"
+            " VALUES (?, ?, ?, 'now', 'test')",
+            (session.session_uid, from_state, to_state),
+        )
+        connection.commit()
+
+
+def test_prepared_multitrack_session_needs_offsets(
+    paths, session_factory, artifact_registrar, tmp_path
+):
+    session = session_factory(paths.db_file, status="auphonic_prepared")
+    _raw_tracks(artifact_registrar, paths, tmp_path, session, 2)
+
+    step = next_step(paths.db_file, session)
+
+    assert step.action == "pre_render"
+    assert step.manual == ("auphonic-offset", session.session_uid, "--apply")
+
+
+def test_prepared_single_track_session_is_not_sent_to_offsets(
+    paths, session_factory, artifact_registrar, tmp_path
+):
+    session = session_factory(paths.db_file, status="auphonic_prepared")
+    _raw_tracks(artifact_registrar, paths, tmp_path, session, 1)
+
+    step = next_step(paths.db_file, session)
+
+    assert step.action == "pre_render"
+    assert step.manual == ("auphonic-preview", session.session_uid)
+
+
+def test_prepared_session_previewed_earlier_is_not_sent_to_offsets(
+    paths, session_factory, artifact_registrar, tmp_path
+):
+    """Returned to `auphonic_prepared` by sync after a failed start: the
+    operator may have edited offsets at the preview, so never suggest
+    re-applying them."""
+    session = session_factory(paths.db_file, status="auphonic_prepared")
+    _raw_tracks(artifact_registrar, paths, tmp_path, session, 2)
+    _event(paths, session, "queued", "auphonic_prepared")
+    _event(paths, session, "auphonic_prepared", "auphonic_previewed")
+    _event(paths, session, "failed", "auphonic_prepared")
+
+    step = next_step(paths.db_file, session)
+
+    assert step.manual == ("auphonic-preview", session.session_uid)
+
+
+def test_fresh_prepare_after_reset_needs_offsets_again(
+    paths, session_factory, artifact_registrar, tmp_path
+):
+    session = session_factory(paths.db_file, status="auphonic_prepared")
+    _raw_tracks(artifact_registrar, paths, tmp_path, session, 2)
+    _event(paths, session, "queued", "auphonic_prepared")
+    _event(paths, session, "auphonic_prepared", "auphonic_previewed")
+    _event(paths, session, "queued", "auphonic_prepared")
+
+    step = next_step(paths.db_file, session)
+
+    assert step.manual == ("auphonic-offset", session.session_uid, "--apply")

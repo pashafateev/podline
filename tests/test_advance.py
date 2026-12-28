@@ -299,3 +299,17 @@ def test_offsets_are_not_reapplied_after_failed_start_and_sync(flow):
 
     assert result.session.status == "waiting_for_finalize"
     assert client.offset_updates == updates_before
+
+
+def test_explicit_preview_on_previewed_session_never_renders(flow):
+    client = flow[3]
+    _advance(flow, preview=True)
+    updates_before = list(client.offset_updates)
+
+    result = _advance(flow, preview=True, preview_again=True)
+
+    assert result.error is None
+    assert result.session.status == "auphonic_previewed"
+    assert result.preview_url == "https://example.test/edit/prod-flow"
+    assert client.started == []
+    assert client.offset_updates == updates_before

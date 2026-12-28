@@ -26,8 +26,10 @@ Rules:
   `workflow.preview_before_render` (default `false`) makes it the default; then
   `--no-preview` skips it for one run. *(My call: you said preview is a good
   option, not a required stop.)*
-- A session already at the preview stop always continues on the next run; the
-  flag only matters before the stop is reached.
+- A session already at the preview stop continues on the next run without the
+  flag; the configured default only applies until the stop is reached once. An
+  explicit `--preview` always stops at the edit page and never starts paid
+  processing. *(Changed after review of PR #65.)*
 - `--master` is accepted only when the session is waiting for the edited mix.
 - When a step fails, `pod next` stops, prints the error, and prints the existing
   manual command for that step. It adds no recovery behaviour of its own.

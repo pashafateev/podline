@@ -7,8 +7,9 @@ import shlex
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
+from podline.db import connect
 from podline.models import ArtifactKind, SessionRecord, SessionStatus
-from podline.repository import get_episode, get_media_artifact
+from podline.repository import get_episode, get_media_artifact, list_media_artifacts
 
 @dataclass(frozen=True)
 class NextStep:
@@ -26,10 +27,16 @@ def next_step(db_file: str, session: SessionRecord) -> NextStep:
             "prepare", "Prepare the Auphonic production.", ("auphonic-prepare", uid)
         )
     if status == SessionStatus.AUPHONIC_PREPARED.value:
+        if offsets_needed(db_file, uid):
+            return NextStep(
+                "pre_render",
+                "Apply track offsets, then preview or render.",
+                ("auphonic-offset", uid, "--apply"),
+            )
         return NextStep(
             "pre_render",
-            "Apply track offsets, then preview or render.",
-            ("auphonic-offset", uid, "--apply"),
+            "Preview or render the prepared Auphonic production.",
+            ("auphonic-preview", uid),
         )
     if status == SessionStatus.AUPHONIC_PREVIEWED.value:
         return NextStep(
@@ -64,6 +71,46 @@ def next_step(db_file: str, session: SessionRecord) -> NextStep:
     else:
         reason = f"The session is in {status!r}, which needs a manual look."
     return NextStep("blocked", reason, ("status", uid))
+
+
+def offsets_needed(db_file: str, session_uid: str) -> bool:
+    """Whether a prepared production still needs its track offsets applied.
+
+    False for a single spoken track, and for a production already shown at the
+    preview stop: a failed start followed by `auphonic-sync` returns a
+    previewed session to `auphonic_prepared`, and the operator may have
+    adjusted offsets on the edit page, so they must not be applied again.
+    """
+    tracks = list_media_artifacts(
+        db_file, session_uid, kind=ArtifactKind.RAW_TRACK.value
+    )
+    if sum(1 for track in tracks if track.role != "mix") < 2:
+        return False
+    return not _previewed_since_prepare(db_file, session_uid)
+
+
+def _previewed_since_prepare(db_file: str, session_uid: str) -> bool:
+    with connect(db_file) as connection:
+        row = connection.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM events
+                WHERE session_uid = :uid
+                  AND to_state = 'auphonic_previewed'
+                  AND id > COALESCE(
+                      (
+                          SELECT MAX(id) FROM events
+                          WHERE session_uid = :uid
+                            AND from_state = 'queued'
+                            AND to_state = 'auphonic_prepared'
+                      ),
+                      0
+                  )
+            )
+            """,
+            {"uid": session_uid},
+        ).fetchone()
+    return bool(row[0])
 
 
 def _post_edit_step(db_file: str, session: SessionRecord) -> NextStep:

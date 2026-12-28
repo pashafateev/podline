@@ -54,7 +54,12 @@ from podline.ingest import IngestError, import_local_folder
 from podline.logging_setup import configure_logging
 from podline.paths import build_runtime_paths, ensure_runtime_dirs
 from podline.podbean import PodbeanError, create_podbean_draft
-from podline.repository import get_session, list_media_artifacts, list_sessions
+from podline.repository import (
+    get_session,
+    get_session_by_cozytrack_id,
+    list_media_artifacts,
+    list_sessions,
+)
 
 app = typer.Typer(help="podline automation CLI.")
 
@@ -762,6 +767,10 @@ def next_command(
     loaded_config, runtime_paths, logger = _bootstrap(config_path, debug=debug)
     config_arg = _config_arg(config)
     session = _resolve_session_arg(runtime_paths, session_uid)
+    if session is None and session_uid != "latest" and not session_uid.startswith("@"):
+        # An already tracked recording, named by its Cozytrack id. Resume it
+        # as-is: re-ingesting would reconcile roles under a prepared production.
+        session = get_session_by_cozytrack_id(runtime_paths.db_file, session_uid)
     if session is None and master is not None:
         # Never ingest on a run that could not use --master anyway.
         typer.echo(MASTER_NOT_EXPECTED)
@@ -835,6 +844,10 @@ def next_command(
             typer.echo(f"Stopped: {exc}")
             raise typer.Exit(code=1)
 
+    # An explicit --preview always stops at the edit page, even when the
+    # session was previewed before; the configured default only applies until
+    # the stop has been reached once.
+    preview_again = preview is True
     if preview is None:
         preview = loaded_config.workflow.preview_before_render
 
@@ -844,6 +857,7 @@ def next_command(
             runtime_paths=runtime_paths,
             session=session,
             preview=preview,
+            preview_again=preview_again,
             master_path=master_path,
             logger=logger,
             on_step=lambda step: typer.echo(f"→ {step.reason}"),

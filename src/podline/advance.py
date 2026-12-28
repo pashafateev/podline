@@ -19,13 +19,12 @@ from podline.auphonic import (
     start_prepared_session_with_auphonic,
 )
 from podline.config import AppConfig
-from podline.db import connect
 from podline.episode_meta import EpisodeMetaError, generate_episode_metadata
 from podline.finalize import FinalizeError, finalize_session
-from podline.guidance import NextStep, next_step
-from podline.models import ArtifactKind, RuntimePaths, SessionRecord
+from podline.guidance import NextStep, next_step, offsets_needed
+from podline.models import RuntimePaths, SessionRecord
 from podline.podbean import PodbeanError, create_podbean_draft
-from podline.repository import get_session, list_media_artifacts
+from podline.repository import get_session
 
 _STEP_ERRORS = (
     AuphonicError,
@@ -59,6 +58,7 @@ def advance(
     runtime_paths: RuntimePaths,
     session: SessionRecord,
     preview: bool = False,
+    preview_again: bool = False,
     master_path: Optional[Path] = None,
     logger: Optional[logging.Logger] = None,
     auphonic_client=None,
@@ -120,9 +120,7 @@ def advance(
             elif step.action == "prepare":
                 prepare_session_with_auphonic(client=auphonic_client, **common)
             elif step.action == "pre_render":
-                if _spoken_track_count(db_file, uid) >= 2 and not _previewed_since_prepare(
-                    db_file, uid
-                ):
+                if offsets_needed(db_file, uid):
                     offset_session_auphonic_production(
                         config=config,
                         runtime_paths=runtime_paths,
@@ -143,46 +141,15 @@ def advance(
                     **common,
                 )
             elif step.action == "render":
+                if preview_again:
+                    # The operator asked for the preview explicitly: show it
+                    # again and never start paid processing on this run.
+                    shown = preview_prepared_session_with_auphonic(
+                        client=auphonic_client, **common
+                    )
+                    return stopped(preview_url=shown.details.get("edit_page") or None)
                 start_prepared_session_with_auphonic(
                     runtime_paths=runtime_paths, client=auphonic_client, **common
                 )
         except _STEP_ERRORS as exc:
             return stopped(error=str(exc), failed_step=step)
-
-
-def _previewed_since_prepare(db_file: str, session_uid: str) -> bool:
-    """Whether this production was already shown at the preview stop.
-
-    A failed start followed by `auphonic-sync` returns a previewed session to
-    `auphonic_prepared`. Offsets were applied before that preview and the
-    operator may have adjusted them on the edit page, so they must not be
-    applied again.
-    """
-    with connect(db_file) as connection:
-        row = connection.execute(
-            """
-            SELECT EXISTS (
-                SELECT 1 FROM events
-                WHERE session_uid = :uid
-                  AND to_state = 'auphonic_previewed'
-                  AND id > COALESCE(
-                      (
-                          SELECT MAX(id) FROM events
-                          WHERE session_uid = :uid
-                            AND from_state = 'queued'
-                            AND to_state = 'auphonic_prepared'
-                      ),
-                      0
-                  )
-            )
-            """,
-            {"uid": session_uid},
-        ).fetchone()
-    return bool(row[0])
-
-
-def _spoken_track_count(db_file: str, session_uid: str) -> int:
-    tracks = list_media_artifacts(
-        db_file, session_uid, kind=ArtifactKind.RAW_TRACK.value
-    )
-    return sum(1 for track in tracks if track.role != "mix")
