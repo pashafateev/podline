@@ -33,18 +33,32 @@ S3 media storage
 - `pod health` reports storage access and cache usage; `pod cache-clear` empties the local cache (entries re-download on demand). Workspaces under `~/podline/workspaces/` are never touched by cache clearing; retire them with `pod workspace-clean` once episodes are out (dry run by default, `--apply` deletes workspaces of `draft_created` sessions untouched for 14+ days, `--older-than-days` to tune).
 
 Getting started
+
+Install the `pod` command with [uv](https://docs.astral.sh/uv/), then run it from any folder. Podline is not published to a package registry yet, so install it from a checkout:
 ```bash
-cd ~/podline
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .[dev]
+uv tool install /path/to/podline
+uv tool update-shell   # only if your shell cannot find `pod` afterwards
 pod init
 pod health
 ```
+The first `pod init` asks whether you already have Podline data. Enter its folder (for example, an old checkout) to keep using the sessions and settings there, or press Enter to start fresh. To choose or change the folder later, run `pod init --use /path/to/folder`.
 
-Local config
-- Commands use `~/podline/config.yaml` by default. Add `--config personal` to use the separate `~/podline-personal/config.yaml`, for example `pod list --config personal`.
-- Full config paths still work with `--config /path/to/config.yaml`. Each selected config loads its adjacent `config.local.yaml` overrides. If the personal config is missing, the command stops without using the default account.
+After pulling changes, update with `uv tool install --force --reinstall /path/to/podline`. Audio commands also need `ffmpeg` (`brew install ffmpeg`).
+
+For development, use an editable environment:
+```bash
+cd /path/to/podline
+uv sync --extra dev
+uv run --extra dev python -m pytest
+```
+
+Config
+- No config file is needed to start. By default, data lives in `~/podline` and Auphonic, Podbean and S3 storage are off until you configure them.
+- Without `--config`, Podline uses the first of these that exists: `~/.config/podline/config.yaml`, the folder chosen in `pod init`, `~/podline/config.yaml`. It never reads a config from the current folder; `pod init` only offers to use that folder if it holds sessions.
+- `--config /path/to/config.yaml` selects another config, and `--config personal` selects `~/podline-personal/config.yaml`. If that file is missing, the command stops without using the default account.
+- Each config is merged with the `config.local.yaml` beside it. Settings you leave out use the defaults.
+- `runtime_home` sets where data lives. A config chosen with `--config` that does not set it keeps its data in its own folder, so separate accounts never share a database. Paths may start with `~`; relative paths are read from the config's folder.
+- If the folder chosen in `pod init` goes missing, commands stop instead of starting with an empty database.
 - Keep committed defaults in `config.yaml`.
 - Put machine-specific paths and secrets in `config.local.yaml`, which is gitignored.
 - Start from `config.local.yaml.example` and copy it to `config.local.yaml`.

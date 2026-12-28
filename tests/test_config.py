@@ -230,3 +230,110 @@ def test_load_config_accepts_safe_download_subdir(tmp_path: Path) -> None:
 
     config = load_config(config_file)
     assert config.cozytrack.download_subdir == "cozytrack"
+
+
+def _fake_home(monkeypatch, tmp_path: Path) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
+def test_defaults_apply_without_any_config(monkeypatch, tmp_path: Path) -> None:
+    home = _fake_home(monkeypatch, tmp_path)
+
+    config = load_config()
+
+    assert config.runtime_home == home / "podline"
+    assert config.paths.raw_root == home / "podline" / "recordings"
+    assert config.paths.deliverables_root == home / "podline" / "deliverables"
+    assert not (
+        config.auphonic.enabled
+        or config.podbean.enabled
+        or config.storage.enabled
+        or config.notifications.enabled
+    )
+
+
+def test_user_config_wins_over_legacy_config(monkeypatch, tmp_path: Path) -> None:
+    home = _fake_home(monkeypatch, tmp_path)
+    legacy = home / "podline"
+    legacy.mkdir()
+    (legacy / "config.yaml").write_text("polling: {interval_seconds: 11}\n")
+    assert load_config().polling.interval_seconds == 11
+
+    user = home / ".config" / "podline"
+    user.mkdir(parents=True)
+    (user / "config.yaml").write_text("polling: {interval_seconds: 22}\n")
+    config = load_config()
+
+    assert config.polling.interval_seconds == 22
+    assert config.runtime_home == home / "podline"
+    # Naming the same file explicitly must select the same data.
+    assert load_config(user / "config.yaml").runtime_home == home / "podline"
+
+
+@pytest.mark.parametrize("folder", [".config/podline", "podline"])
+def test_local_overrides_work_without_a_main_config(
+    monkeypatch, tmp_path: Path, folder: str
+) -> None:
+    home = _fake_home(monkeypatch, tmp_path)
+    (home / folder).mkdir(parents=True)
+    (home / folder / "config.local.yaml").write_text(
+        "auphonic: {enabled: true, preset_ids: {speakers_3: abc}}\n"
+    )
+
+    config = load_config()
+
+    assert config.auphonic.enabled is True
+    assert config.auphonic.preset_ids["speakers_3"] == "abc"
+    assert config.auphonic.preset_ids["speakers_2"] == ""
+    assert config.auphonic.base_url == "https://auphonic.com/api"
+    assert config.runtime_home == home / "podline"
+
+
+def test_paths_expand_home_and_resolve_against_the_config_folder(
+    monkeypatch, tmp_path: Path
+) -> None:
+    home = _fake_home(monkeypatch, tmp_path)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    config_file = folder / "config.yaml"
+    config_file.write_text(
+        "runtime_home: ~/data\npaths: {raw_root: takes, deliverables_root: ~/out}\n"
+    )
+
+    config = load_config(config_file)
+
+    assert config.runtime_home == home / "data"
+    assert config.paths.raw_root == folder / "takes"
+    assert config.paths.deliverables_root == home / "out"
+
+
+@pytest.mark.parametrize("content", ["", "runtime_home:\n"])
+def test_explicit_config_without_runtime_home_uses_its_own_folder(
+    monkeypatch, tmp_path: Path, content: str
+) -> None:
+    _fake_home(monkeypatch, tmp_path)
+    folder = tmp_path / "other-show"
+    folder.mkdir()
+    (folder / "config.yaml").write_text(content)
+
+    assert load_config(folder / "config.yaml").runtime_home == folder
+
+
+def test_non_mapping_config_is_rejected(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("- just\n- a list\n")
+
+    with pytest.raises(ValueError, match="YAML mapping"):
+        load_config(config_file)
+
+
+def test_committed_config_has_no_machine_specific_home() -> None:
+    committed = Path(__file__).resolve().parents[1] / "config.yaml"
+    text = committed.read_text(encoding="utf-8")
+
+    assert "/Users/" not in text
+    assert "/home/" not in text
