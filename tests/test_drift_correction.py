@@ -22,6 +22,7 @@ from podline.cozytrack.client import CozytrackSession, CozytrackTrack
 from podline.drift_correction import (
     apply_drift_correction,
     apply_drift_corrections,
+    stored_input_matches_key,
     stretch_filter,
     choose_check_windows,
     parse_rms_levels,
@@ -1537,3 +1538,156 @@ def test_plan_refuses_when_reference_likely_gained_time(
             filename="Tr1.webm",
             cozytrack_client=cozytrack,
         )
+
+
+# ---- Follow-up: a slow track that started first; readback formats ----
+
+# Tr3 (Safari, slow clock) started first and lost 2.4 s, so Tr1, which started
+# 1 s later, is the longest. Tr2 agrees with Tr1, so Tr1 is healthy.
+SLOW_TRACK_STARTED_FIRST = [
+    ("host1", "Tr1.webm", 4627.734, "host"),
+    ("guest1", "Tr2.webm", 4626.734, "guest-a"),
+    ("guest2", "Tr3.webm", 4626.334, "guest-b"),
+]
+SLOW_TRACK_STARTED_FIRST_CREATED_AT = [1.0, 2.0, 0.0]
+
+
+def test_plan_corrects_slow_track_that_started_first_when_others_agree(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path,
+        runtime_paths,
+        session_factory,
+        artifact_registrar,
+        tracks=SLOW_TRACK_STARTED_FIRST,
+        created_at_offsets=SLOW_TRACK_STARTED_FIRST_CREATED_AT,
+    )
+
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+
+    assert plan.reference.asset.filename == "Tr1.webm"
+    assert plan.start_offset_seconds == pytest.approx(-1.0)
+    assert plan.target_duration_seconds == pytest.approx(4628.734)
+    assert plan.diagnosis.lost_seconds == pytest.approx(2.4)
+
+
+def test_apply_makes_corrected_early_track_the_reference(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    moto_s3,
+    tmp_path,
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path,
+        runtime_paths,
+        session_factory,
+        artifact_registrar,
+        tracks=SLOW_TRACK_STARTED_FIRST,
+        created_at_offsets=SLOW_TRACK_STARTED_FIRST_CREATED_AT,
+    )
+    plan = plan_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        filename="Tr3.webm",
+        cozytrack_client=cozytrack,
+    )
+    corrected = tmp_path / "work" / plan.corrected_filename
+    corrected.parent.mkdir()
+    corrected.write_bytes(b"stretched audio")
+    client = FakeAuphonicClient()
+
+    result = apply_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=runtime_paths.db_file,
+        session=session,
+        plan=plan,
+        corrected_path=corrected,
+        client=client,
+        cozytrack_client=cozytrack,
+        duration_probe=lambda path: 4628.734,
+    )
+
+    assert result.offset_result.plan.reference_asset.filename == "Tr3_drift_corrected.flac"
+    assert [(t, o) for _p, t, o in client.offset_updates] == [
+        ("Host", pytest.approx(1.0)),
+        ("Remote 1", pytest.approx(2.0)),
+    ]
+
+
+def test_plan_refuses_early_track_when_no_other_track_backs_the_reference(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path
+) -> None:
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path,
+        runtime_paths,
+        session_factory,
+        artifact_registrar,
+        tracks=[
+            ("host1", "Tr1.webm", 3600.0, "host"),       # healthy, started first
+            ("guest1", "Tr2.webm", 3600.8, "guest-a"),   # started 0.3 s later, gained 1.1 s
+            ("guest2", "Tr3.webm", 3599.5, "guest-b"),   # healthy, started 0.5 s in
+        ],
+        created_at_offsets=[0.0, 0.3, 0.5],
+    )
+
+    with pytest.raises(AuphonicError, match=r"before the reference Tr2\.webm.*gained time"):
+        plan_drift_correction(
+            config=config,
+            runtime_paths=runtime_paths,
+            db_file=runtime_paths.db_file,
+            session=session,
+            filename="Tr1.webm",
+            cozytrack_client=cozytrack,
+        )
+
+
+KEY = "sessions/sd-drift/raw_track_corrected/abc123/Tr3_drift_corrected.flac"
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        KEY,
+        "/" + KEY,
+        "podline-media/" + KEY,
+        "https://bucket.s3.amazonaws.com/" + KEY + "?X-Amz-Signature=s",
+        "https://s3.example/bucket/sessions/sd-drift/raw_track_corrected/abc123/Tr3_drift_corrected.flac",
+        "Tr3_drift_corrected.flac",
+    ],
+)
+def test_stored_input_matches_key_in_the_forms_auphonic_may_return(stored) -> None:
+    assert stored_input_matches_key(stored, KEY)
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "",
+        "sessions/sd-drift/raw_track/c/Tr3.webm",
+        "sessions/sd-drift/raw_track_corrected/earlierhash/Tr3_drift_corrected.flac",
+        "https://bucket.s3.amazonaws.com/sessions/sd-drift/raw_track_corrected/"
+        "earlierhash/Tr3_drift_corrected.flac?X-Amz-Signature=s",
+        "Tr3.webm",
+    ],
+)
+def test_stored_input_rejects_other_files(stored) -> None:
+    assert not stored_input_matches_key(stored, KEY)

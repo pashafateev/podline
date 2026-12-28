@@ -25,6 +25,7 @@ from pathlib import Path
 import shutil
 import subprocess
 from typing import Dict, List, Optional, Sequence, Tuple
+from urllib.parse import unquote, urlparse
 
 from podline.artifacts import materialize_artifact_record
 from podline.auphonic import (
@@ -174,16 +175,20 @@ def plan_drift_correction(
             f"{_OFFSET_CREATED_AT_TOLERANCE_SECONDS:.3f}s tolerance (off by "
             f"{diagnosis.lost_seconds:+.3f}s); no drift correction needed."
         )
-    if diagnosis.created_at_offset_seconds < 0:
+    if diagnosis.created_at_offset_seconds < 0 and not any(
+        not other.flagged for other in diagnoses if other is not diagnosis
+    ):
         # Everyone stops together, so the track that started first should be
-        # the longest. One that started earlier yet is shorter than the
-        # reference more likely means the reference gained time (fast clock);
-        # stretching this track would then "fix" the healthy audio.
+        # the longest. One that started earlier yet is shorter means either it
+        # lost time or the reference gained time (fast clock). Another track
+        # that agrees with the reference settles it: the reference is healthy.
+        # With no such track, stretching this one could "fix" healthy audio.
         raise AuphonicError(
             f"{target.asset.filename} started "
             f"{abs(diagnosis.created_at_offset_seconds):.3f}s before the reference "
-            f"{timing.reference.asset.filename} yet is shorter. The reference "
-            f"may have gained time (its clock ran fast), in which case "
+            f"{timing.reference.asset.filename} yet is shorter, and no other "
+            f"track agrees with {timing.reference.asset.filename}'s timing. The "
+            f"reference may have gained time (its clock ran fast), in which case "
             f"stretching {target.asset.filename} would be wrong. Correct this "
             "session by hand."
         )
@@ -513,9 +518,7 @@ def apply_drift_corrections(
     for _plan, corrected_path, _duration, track_id, _sha, key, _uri in uploaded:
         track = _find_multi_input_track_by_id(attached_tracks, track_id)
         stored = str((track or {}).get("input_file") or "").strip()
-        # The key embeds the content hash, so this also catches an earlier
-        # render of the same filename left attached by an interrupted run.
-        if stored != key:
+        if not stored_input_matches_key(stored, key):
             raise AuphonicError(
                 f"Auphonic track {track_id} still lists "
                 f"{_input_file_basename(stored) or 'no input'} "
@@ -674,6 +677,25 @@ def _require_all_drifting_tracks(
             "one, then apply them together: "
             f"pod auphonic-offset {session_uid} {flags} --apply"
         )
+
+
+def stored_input_matches_key(stored: str, key: str) -> bool:
+    """True when Auphonic's ``input_file`` readback names the uploaded key.
+
+    Auphonic may report the bare key, a path with a bucket prefix, or a URL.
+    The key embeds the content hash, so matching the whole key also catches an
+    earlier render of the same filename left attached by an interrupted run.
+    A bare filename carries no hash; it can only be matched by name.
+    """
+    text = str(stored or "").strip()
+    if not text:
+        return False
+    parsed = urlparse(text)
+    path = parsed.path if parsed.scheme or parsed.netloc else text
+    path = unquote(path.split("?", 1)[0]).strip("/")
+    if "/" not in path:
+        return path == Path(key).name
+    return path == key or path.endswith("/" + key)
 
 
 def _find_track_for_correction(
