@@ -762,6 +762,13 @@ def next_command(
     loaded_config, runtime_paths, logger = _bootstrap(config_path, debug=debug)
     config_arg = _config_arg(config)
     session = _resolve_session_arg(runtime_paths, session_uid)
+    if session is None and master is not None:
+        # Never ingest on a run that could not use --master anyway.
+        typer.echo(MASTER_NOT_EXPECTED)
+        typer.secho(
+            f"✖ Session not found: {session_uid}", fg=typer.colors.RED, bold=True
+        )
+        raise typer.Exit(code=1)
     if (
         session is None
         and session_uid != "latest"
@@ -800,6 +807,18 @@ def next_command(
         if command:
             typer.echo(f"{label}: {command}")
 
+    def show_stopped(error: str, step) -> None:
+        # After a failure, name the manual command for the saved state; `pod
+        # next` would only repeat the step that just failed.
+        typer.echo(f"Stopped: {error}")
+        if step.action == "draft":
+            typer.echo(
+                "Check Podbean for an existing draft before retrying; "
+                "a retry submits a new one."
+            )
+        if step.manual:
+            typer.echo(f"Run manually: {format_command(step.manual, config_arg)}")
+
     master_path = None
     if master is not None:
         if session.status != "waiting_for_finalize":
@@ -832,12 +851,16 @@ def next_command(
     except KeyboardInterrupt:
         typer.echo(f"Interrupted. Check: {format_command(('status', uid), config_arg)}")
         raise typer.Exit(code=130)
+    except Exception as exc:  # anything a step did not report as its own error
+        logger.exception("pod next stopped unexpectedly for %s", uid)
+        latest = get_session(runtime_paths.db_file, uid) or session
+        show_stopped(str(exc) or type(exc).__name__, next_step(runtime_paths.db_file, latest))
+        raise typer.Exit(code=1)
 
     step = result.step
     if result.error:
         logger.error("pod next stopped for %s: %s", uid, result.error)
-        typer.echo(f"Stopped: {result.error}")
-        show_command("Run manually", step)
+        show_stopped(result.error, step)
         raise typer.Exit(code=1)
 
     _print_header("Next")

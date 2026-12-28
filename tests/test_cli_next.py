@@ -338,3 +338,54 @@ def test_next_with_known_session_does_not_ingest(harness, ingest):
     harness.invoke("next", "session-test-1")
 
     assert ingest == []
+
+
+def test_failure_prints_manual_command_not_pod_next(harness):
+    session = harness.seed("ready_for_draft")
+    harness.outcome = lambda s: AdvanceResult(
+        session=s,
+        step=NextStep("metadata", "x", ("episode-meta", s.session_uid)),
+        error="OPENAI_API_KEY is required",
+        failed_step=NextStep("metadata", "x", ("episode-meta", s.session_uid)),
+    )
+
+    result = harness.invoke("next", "@1")
+
+    assert result.exit_code == 1
+    assert f"Run manually: pod episode-meta {session.session_uid}" in result.stdout
+    assert "pod next" not in result.stdout
+
+
+def test_draft_failure_warns_to_check_podbean_first(harness):
+    harness.seed("ready_for_draft")
+    draft = lambda s: NextStep("draft", "x", ("podbean-draft", s.session_uid))
+    harness.outcome = lambda s: AdvanceResult(
+        session=s, step=draft(s), error="no episode id", failed_step=draft(s)
+    )
+
+    result = harness.invoke("next", "@1")
+
+    assert "Check Podbean for an existing draft before retrying" in result.stdout
+
+
+def test_unexpected_error_stops_cleanly(harness):
+    session = harness.seed("queued")
+
+    def explode(_session):
+        raise RuntimeError("connection reset")
+
+    harness.outcome = explode
+
+    result = harness.invoke("next", "@1")
+
+    assert result.exit_code == 1
+    assert "Stopped: connection reset" in result.stdout
+    assert f"Run manually: pod auphonic-prepare {session.session_uid}" in result.stdout
+
+
+def test_master_with_untracked_id_is_rejected_before_ingest(harness, ingest):
+    result = harness.invoke("next", "ct-abc123", "--master", "ep52")
+
+    assert result.exit_code == 1
+    assert "--master is only accepted" in result.stdout
+    assert ingest == []

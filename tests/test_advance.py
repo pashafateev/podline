@@ -272,3 +272,30 @@ def test_master_rejected_when_not_waiting(flow, tmp_path):
     )
     assert result.session.status == "queued"
     assert client.tracks == []
+
+
+def test_offsets_are_not_reapplied_after_failed_start_and_sync(flow):
+    """A failed render followed by `auphonic-sync` returns the session to
+    `auphonic_prepared`; edits made at the preview stop must still survive."""
+    from podline.auphonic import reconcile_production_to_session
+
+    config, paths, session, client = flow
+    _advance(flow, preview=True)
+    updates_before = list(client.offset_updates)
+    client.fail_start = True
+    assert _advance(flow).session.status == "failed"
+    reconcile_production_to_session(
+        config=config,
+        runtime_paths=paths,
+        db_file=paths.db_file,
+        production_id="prod-flow",
+        session=get_session(paths.db_file, session.session_uid),
+        client=client,
+    )
+    assert get_session(paths.db_file, session.session_uid).status == "auphonic_prepared"
+    client.fail_start = False
+
+    result = _advance(flow)
+
+    assert result.session.status == "waiting_for_finalize"
+    assert client.offset_updates == updates_before

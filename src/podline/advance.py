@@ -19,6 +19,7 @@ from podline.auphonic import (
     start_prepared_session_with_auphonic,
 )
 from podline.config import AppConfig
+from podline.db import connect
 from podline.episode_meta import EpisodeMetaError, generate_episode_metadata
 from podline.finalize import FinalizeError, finalize_session
 from podline.guidance import NextStep, next_step
@@ -119,7 +120,9 @@ def advance(
             elif step.action == "prepare":
                 prepare_session_with_auphonic(client=auphonic_client, **common)
             elif step.action == "pre_render":
-                if _spoken_track_count(db_file, uid) >= 2:
+                if _spoken_track_count(db_file, uid) >= 2 and not _previewed_since_prepare(
+                    db_file, uid
+                ):
                     offset_session_auphonic_production(
                         config=config,
                         runtime_paths=runtime_paths,
@@ -145,6 +148,37 @@ def advance(
                 )
         except _STEP_ERRORS as exc:
             return stopped(error=str(exc), failed_step=step)
+
+
+def _previewed_since_prepare(db_file: str, session_uid: str) -> bool:
+    """Whether this production was already shown at the preview stop.
+
+    A failed start followed by `auphonic-sync` returns a previewed session to
+    `auphonic_prepared`. Offsets were applied before that preview and the
+    operator may have adjusted them on the edit page, so they must not be
+    applied again.
+    """
+    with connect(db_file) as connection:
+        row = connection.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM events
+                WHERE session_uid = :uid
+                  AND to_state = 'auphonic_previewed'
+                  AND id > COALESCE(
+                      (
+                          SELECT MAX(id) FROM events
+                          WHERE session_uid = :uid
+                            AND from_state = 'queued'
+                            AND to_state = 'auphonic_prepared'
+                      ),
+                      0
+                  )
+            )
+            """,
+            {"uid": session_uid},
+        ).fetchone()
+    return bool(row[0])
 
 
 def _spoken_track_count(db_file: str, session_uid: str) -> int:
