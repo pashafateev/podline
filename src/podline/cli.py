@@ -34,6 +34,7 @@ from podline.config import (
     default_config_path,
     has_podline_data,
     load_config,
+    load_folder_config,
     remember_data_folder,
     user_config_exists,
 )
@@ -206,12 +207,14 @@ def _resolve_config_path(config: Optional[Path]) -> Optional[Path]:
     return None
 
 
-def _load_cli_config(config_path: Optional[Path]):
+def _load_cli_config(
+    config_path: Optional[Path], *, load=load_config, param_hint: str = "--config"
+):
     try:
-        return load_config(config_path)
+        return load(config_path)
     except (OSError, TypeError, ValueError) as exc:
         raise typer.BadParameter(
-            f"Could not load configuration: {exc}", param_hint="--config"
+            f"Could not load configuration: {exc}", param_hint=param_hint
         ) from exc
 
 
@@ -244,9 +247,8 @@ def _use_data_folder(folder: Path) -> None:
         )
     if not has_podline_data(folder):
         raise typer.BadParameter(f"No Podline data in {folder}", param_hint="--use")
-    config_file = folder / "config.yaml"
-    if config_file.is_file():
-        _load_cli_config(config_file)  # Reject a broken config before saving.
+    # Reject a broken config before replacing a working choice.
+    _load_cli_config(folder, load=load_folder_config, param_hint="--use")
     remember_data_folder(folder)
 
 
@@ -254,8 +256,8 @@ def _ask_for_existing_data() -> None:
     """On first setup, let the user point Podline at data they already have."""
     try:
         config_path = default_config_path()
-    except OSError:
-        return  # The remembered folder is missing; loading reports it.
+    except (OSError, ValueError):
+        return  # The saved folder is missing or damaged; loading reports it.
     if has_podline_data(config_path.parent) or _has_sessions(Path.home() / "podline"):
         return
 

@@ -117,7 +117,14 @@ def remembered_data_folder() -> Optional[Path]:
     marker = _data_folder_file()
     if not marker.is_file():
         return None
-    folder = Path(marker.read_text(encoding="utf-8").strip())
+    saved = marker.read_text(encoding="utf-8").strip()
+    folder = Path(saved)
+    if not folder.is_absolute():
+        # A blank or relative path would select the current folder.
+        raise ValueError(
+            f"{marker} does not hold a full folder path. "
+            "Run `pod init --use FOLDER` to choose the folder again."
+        )
     if not has_podline_data(folder):
         # Never start empty just because a drive is unplugged or a folder moved.
         raise FileNotFoundError(
@@ -218,6 +225,15 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
             raise FileNotFoundError(f"Config file not found: {config_path}")
     else:
         config_path = default_config_path()
+    return _load_config_at(config_path)
+
+
+def load_folder_config(folder: Path) -> AppConfig:
+    """Load a data folder's settings, whichever config files it has."""
+    return _load_config_at(folder / "config.yaml")
+
+
+def _load_config_at(config_path: Path) -> AppConfig:
     data = _read_config_data(config_path) if config_path.is_file() else {}
 
     local_config_path = config_path.with_name("config.local.yaml")

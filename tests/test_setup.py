@@ -175,3 +175,38 @@ def test_commands_announce_a_new_database_once(home: Path) -> None:
     assert "Created a new, empty database" in first.output
     assert "pod init" in first.output
     assert "Created a new" not in second.output
+
+
+@pytest.mark.parametrize("saved", ["", "  \n", ".", "relative/folder"])
+def test_damaged_saved_folder_never_selects_the_current_folder(
+    home: Path, monkeypatch, tmp_path: Path, saved: str
+) -> None:
+    current = _data_folder(tmp_path / "current")
+    _data_folder(current / "relative" / "folder")
+    monkeypatch.chdir(current)
+    db_file = current / "state" / "state.db"
+    before = db_file.read_bytes()
+    marker = home / ".config" / "podline" / "data-folder"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(saved)
+
+    result = runner.invoke(app, ["reset-db", "--yes"])
+
+    assert result.exit_code == 2, result.output
+    assert db_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("name", ["config.yaml", "config.local.yaml"])
+def test_failed_init_use_keeps_the_previous_folder(
+    home: Path, tmp_path: Path, name: str
+) -> None:
+    good = _data_folder(tmp_path / "good")
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / name).write_text('auphonic: "unclosed\n')
+    assert runner.invoke(app, ["init", "--use", str(good)]).exit_code == 0
+
+    result = runner.invoke(app, ["init", "--use", str(bad)])
+
+    assert result.exit_code == 2
+    _assert_uses(good)
