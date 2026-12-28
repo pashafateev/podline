@@ -30,7 +30,6 @@ from podline.repository import (
     get_media_artifact,
     get_session,
     list_media_artifacts,
-    upsert_episode_metadata,
 )
 
 
