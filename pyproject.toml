@@ -21,6 +21,7 @@ dependencies = [
 dev = [
   "moto[s3]>=5.0,<6.0",
   "pytest>=8.0",
+  "ruff>=0.17,<0.18",
 ]
 
 [project.scripts]
@@ -37,3 +38,11 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py39"
+
+[tool.ruff.lint]
+# Deliberately narrow: only rules that catch real bugs (undefined names,
+# unused imports, syntax errors). Style rules are tracked separately.
+select = ["E9", "F"]
