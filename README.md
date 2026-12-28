@@ -41,6 +41,8 @@ uv tool update-shell   # only if your shell cannot find `pod` afterwards
 pod init
 pod health
 ```
+The first `pod init` asks whether you already have Podline data. Enter its folder (for example, an old checkout) to keep using the sessions and settings there, or press Enter to start fresh. To choose or change the folder later, run `pod init --use /path/to/folder`.
+
 After pulling changes, update with `uv tool install --force --reinstall /path/to/podline`. Audio commands also need `ffmpeg` (`brew install ffmpeg`).
 
 For development, use an editable environment:
@@ -52,11 +54,11 @@ uv run --extra dev python -m pytest
 
 Config
 - No config file is needed to start. By default, data lives in `~/podline` and Auphonic, Podbean and S3 storage are off until you configure them.
-- Without `--config`, Podline uses `~/.config/podline/config.yaml` if it exists, otherwise `~/podline/config.yaml`. It never reads a config from the current folder.
+- Without `--config`, Podline uses the first of these that exists: `~/.config/podline/config.yaml`, the folder chosen in `pod init`, `~/podline/config.yaml`. It never reads a config from the current folder; `pod init` only offers to use that folder if it holds sessions.
 - `--config /path/to/config.yaml` selects another config, and `--config personal` selects `~/podline-personal/config.yaml`. If that file is missing, the command stops without using the default account.
 - Each config is merged with the `config.local.yaml` beside it. Settings you leave out use the defaults.
 - `runtime_home` sets where data lives. A config chosen with `--config` that does not set it keeps its data in its own folder, so separate accounts never share a database. Paths may start with `~`; relative paths are read from the config's folder.
-- Already have data in a checkout elsewhere? Link it with `ln -s /path/to/podline ~/podline`, or set `runtime_home`.
+- If the folder chosen in `pod init` goes missing, commands stop instead of starting with an empty database.
 - Keep committed defaults in `config.yaml`.
 - Put machine-specific paths and secrets in `config.local.yaml`, which is gitignored.
 - Start from `config.local.yaml.example` and copy it to `config.local.yaml`.

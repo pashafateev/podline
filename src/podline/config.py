@@ -91,13 +91,58 @@ def _user_config_path() -> Path:
     return Path.home() / ".config" / "podline" / "config.yaml"
 
 
+def _config_exists(config_path: Path) -> bool:
+    """Either file of a config.yaml / config.local.yaml pair counts."""
+    return (
+        config_path.is_file() or config_path.with_name("config.local.yaml").is_file()
+    )
+
+
+def user_config_exists() -> bool:
+    return _config_exists(_user_config_path())
+
+
+def has_podline_data(folder: Path) -> bool:
+    return (folder / "state" / "state.db").is_file() or _config_exists(
+        folder / "config.yaml"
+    )
+
+
+def _data_folder_file() -> Path:
+    return _user_config_path().with_name("data-folder")
+
+
+def remembered_data_folder() -> Optional[Path]:
+    """The existing data folder chosen in `pod init`, if any."""
+    marker = _data_folder_file()
+    if not marker.is_file():
+        return None
+    folder = Path(marker.read_text(encoding="utf-8").strip())
+    if not has_podline_data(folder):
+        # Never start empty just because a drive is unplugged or a folder moved.
+        raise FileNotFoundError(
+            f"No Podline data in {folder}, the folder chosen in `pod init`. "
+            "Reconnect it, or run `pod init --use FOLDER` to choose another."
+        )
+    return folder
+
+
+def remember_data_folder(folder: Path) -> None:
+    marker = _data_folder_file()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(f"{folder}\n", encoding="utf-8")
+
+
 def default_config_path() -> Path:
-    """The config used without --config. Either file of a pair selects it."""
+    """The config used without --config."""
     user_config = _user_config_path()
-    for candidate in (user_config, Path.home() / "podline" / "config.yaml"):
-        if candidate.is_file() or candidate.with_name("config.local.yaml").is_file():
-            return candidate
-    return user_config
+    if _config_exists(user_config):
+        return user_config
+    remembered = remembered_data_folder()
+    if remembered is not None:
+        return remembered / "config.yaml"
+    legacy_config = Path.home() / "podline" / "config.yaml"
+    return legacy_config if _config_exists(legacy_config) else user_config
 
 
 def _default_config_data(runtime_home: Path) -> Dict[str, Any]:
@@ -149,16 +194,16 @@ def _read_config_data(config_path: Path) -> Dict[str, Any]:
     return data
 
 
-def _default_runtime_home(config_path: Path, *, explicit: bool) -> Path:
+def _default_runtime_home(config_path: Path) -> Path:
     """Where data lives when the config does not say.
 
-    An explicitly chosen config keeps its data beside itself rather than in
-    ~/podline, so a partial config for another account can never read or reset
-    the default account's database.
+    Every config except the one in ~/.config keeps its data beside itself, so a
+    partial config for another account can never read or reset the default
+    account's database.
     """
-    if explicit and config_path != _user_config_path().resolve():
-        return config_path.parent
-    return Path.home() / "podline"
+    if config_path.resolve() == _user_config_path().resolve():
+        return Path.home() / "podline"
+    return config_path.parent
 
 
 def _config_path_value(value: Any, base: Path) -> Path:
@@ -167,8 +212,7 @@ def _config_path_value(value: Any, base: Path) -> Path:
 
 
 def load_config(config_path: Optional[Path] = None) -> AppConfig:
-    explicit = config_path is not None
-    if explicit:
+    if config_path is not None:
         config_path = config_path.expanduser().resolve()
         if not config_path.is_file():
             raise FileNotFoundError(f"Config file not found: {config_path}")
@@ -185,7 +229,7 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
     runtime_home = (
         _config_path_value(configured_home, base)
         if configured_home
-        else _default_runtime_home(config_path, explicit=explicit)
+        else _default_runtime_home(config_path)
     )
     data = _deep_merge(_default_config_data(runtime_home), data)
 

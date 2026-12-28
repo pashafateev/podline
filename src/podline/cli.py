@@ -1,5 +1,7 @@
 from pathlib import Path
 import re
+import sqlite3
+import sys
 from typing import List, Optional
 import webbrowser
 
@@ -28,7 +30,13 @@ from podline.auphonic import (
     resolve_stem_workspace_metadata,
     start_prepared_session_with_auphonic,
 )
-from podline.config import load_config
+from podline.config import (
+    default_config_path,
+    has_podline_data,
+    load_config,
+    remember_data_folder,
+    user_config_exists,
+)
 from podline.storage import redact_url, sha256_of_file, storage_health
 from podline.cozytrack.client import CozytrackClient, CozytrackError
 from podline.cozytrack.ingest import (
@@ -207,11 +215,83 @@ def _load_cli_config(config_path: Optional[Path]):
         ) from exc
 
 
+def _is_interactive() -> bool:
+    return sys.stdin.isatty()
+
+
+def _has_sessions(folder: Path) -> bool:
+    db_file = folder / "state" / "state.db"
+    if not db_file.is_file():
+        return False
+    try:
+        connection = sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            return connection.execute("SELECT 1 FROM sessions").fetchone() is not None
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return True  # Unreadable is not the same as empty.
+
+
+def _use_data_folder(folder: Path) -> None:
+    """Remember an existing data folder for every later command."""
+    folder = folder.expanduser().resolve()
+    if user_config_exists():
+        raise typer.BadParameter(
+            "~/.config/podline already has a config, which takes priority. "
+            "Set runtime_home there instead.",
+            param_hint="--use",
+        )
+    if not has_podline_data(folder):
+        raise typer.BadParameter(f"No Podline data in {folder}", param_hint="--use")
+    config_file = folder / "config.yaml"
+    if config_file.is_file():
+        _load_cli_config(config_file)  # Reject a broken config before saving.
+    remember_data_folder(folder)
+
+
+def _ask_for_existing_data() -> None:
+    """On first setup, let the user point Podline at data they already have."""
+    try:
+        config_path = default_config_path()
+    except OSError:
+        return  # The remembered folder is missing; loading reports it.
+    if has_podline_data(config_path.parent) or _has_sessions(Path.home() / "podline"):
+        return
+
+    current = Path.cwd()
+    if _has_sessions(current) and typer.confirm(
+        f"Found Podline data in {current}. Use it?", default=True
+    ):
+        _use_data_folder(current)
+        return
+
+    while True:
+        answer = typer.prompt(
+            "Folder with your existing Podline data (press Enter to start fresh)",
+            default="",
+            show_default=False,
+        ).strip()
+        if not answer:
+            return
+        folder = Path(answer).expanduser().resolve()
+        if has_podline_data(folder):
+            _use_data_folder(folder)
+            return
+        typer.secho(f"No Podline data in {folder}", fg=typer.colors.YELLOW)
+
+
 def _bootstrap(config_path: Optional[Path], debug: bool = False):
     loaded_config = _load_cli_config(config_path)
     runtime_paths = build_runtime_paths(loaded_config)
+    is_new = not Path(runtime_paths.db_file).exists()
     ensure_runtime_dirs(runtime_paths)
     initialize_database(runtime_paths.db_file)
+    if is_new:
+        message = f"Created a new, empty database: {runtime_paths.db_file}"
+        if config_path is None:
+            message += "\nAlready have Podline data? Run `pod init --use FOLDER`."
+        typer.secho(message, fg=typer.colors.YELLOW, err=True)
     logger = configure_logging(runtime_paths.logs_dir, debug=debug)
     return loaded_config, runtime_paths, logger
 
@@ -336,11 +416,20 @@ def _resolve_finalize_master(
 @app.command()
 def init(
     debug: bool = typer.Option(False, "--debug", help="Enable debug logging."),
+    use: Optional[Path] = typer.Option(
+        None, "--use", help="Use the existing Podline data in this folder from now on."
+    ),
     config: Optional[Path] = typer.Option(
         None, "--config", help="Path to config.yaml, or personal for ~/podline-personal/config.yaml."
     ),
 ) -> None:
-    """Initialize runtime directories, logging, health file, and SQLite schema."""
+    """Set up Podline, starting fresh or using a folder that already has data."""
+    if use is not None and config is not None:
+        raise typer.BadParameter("Use either --use or --config, not both.")
+    if use is not None:
+        _use_data_folder(use)
+    elif config is None and _is_interactive():
+        _ask_for_existing_data()
     config_path = _resolve_config_path(config)
     loaded_config, runtime_paths, logger = _bootstrap(config_path, debug=debug)
     snapshot = write_health_snapshot(
