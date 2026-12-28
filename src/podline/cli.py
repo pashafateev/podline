@@ -5,7 +5,7 @@ import webbrowser
 
 import typer
 
-from podline.advance import RUNNABLE_ACTIONS, advance
+from podline.advance import MASTER_NOT_EXPECTED, RUNNABLE_ACTIONS, advance
 from podline.artifacts import (
     ArtifactError,
     apply_workspace_cleanup,
@@ -777,9 +777,7 @@ def next_command(
     master_path = None
     if master is not None:
         if session.status != "waiting_for_finalize":
-            typer.echo(
-                "--master is only accepted while the session is waiting for the edited mix."
-            )
+            typer.echo(MASTER_NOT_EXPECTED)
             step = next_step(runtime_paths.db_file, session)
             typer.echo(step.reason)
             show_command("Next", step)

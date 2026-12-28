@@ -15,16 +15,32 @@ from podline.auphonic import (
     offset_session_auphonic_production,
     prepare_session_with_auphonic,
     preview_prepared_session_with_auphonic,
+    refresh_transcript_with_auphonic,
     start_prepared_session_with_auphonic,
 )
 from podline.config import AppConfig
+from podline.episode_meta import EpisodeMetaError, generate_episode_metadata
+from podline.finalize import FinalizeError, finalize_session
 from podline.guidance import NextStep, next_step
 from podline.models import ArtifactKind, RuntimePaths, SessionRecord
+from podline.podbean import PodbeanError, create_podbean_draft
 from podline.repository import get_session, list_media_artifacts
 
-_STEP_ERRORS = (AuphonicError, ArtifactError)
-# Actions `advance` carries out itself; everything else is a stop.
-RUNNABLE_ACTIONS = frozenset({"prepare", "pre_render", "render"})
+_STEP_ERRORS = (
+    AuphonicError,
+    ArtifactError,
+    FinalizeError,
+    EpisodeMetaError,
+    PodbeanError,
+)
+# Actions `advance` carries out unprompted; everything else is a stop.
+# `await_master` runs only when the caller supplies the edited mix.
+RUNNABLE_ACTIONS = frozenset(
+    {"prepare", "pre_render", "render", "refresh", "metadata", "draft"}
+)
+MASTER_NOT_EXPECTED = (
+    "--master is only accepted while the session is waiting for the edited mix."
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +61,8 @@ def advance(
     master_path: Optional[Path] = None,
     logger: Optional[logging.Logger] = None,
     auphonic_client=None,
+    podbean_client=None,
+    openai_client=None,
     on_step: Callable[[NextStep], None] = lambda step: None,
 ) -> AdvanceResult:
     db_file = runtime_paths.db_file
@@ -60,11 +78,17 @@ def advance(
         latest = current()
         return AdvanceResult(session=latest, step=next_step(db_file, latest), **extra)
 
+    if master_path is not None:
+        first = next_step(db_file, current())
+        if first.action != "await_master":
+            return stopped(error=MASTER_NOT_EXPECTED)
+
     previous_action = None
     while True:
         session = current()
         step = next_step(db_file, session)
-        if step.action not in RUNNABLE_ACTIONS:
+        finalizing = step.action == "await_master" and master_path is not None
+        if step.action not in RUNNABLE_ACTIONS and not finalizing:
             return AdvanceResult(session=session, step=step)
         if step.action == previous_action:
             return AdvanceResult(
@@ -77,8 +101,22 @@ def advance(
         on_step(step)
 
         common = dict(config=config, db_file=db_file, session=session, logger=logger)
+        post_edit = dict(
+            config=config, runtime_paths=runtime_paths, db_file=db_file, session=session
+        )
         try:
-            if step.action == "prepare":
+            if finalizing:
+                finalize_session(master_path=master_path, **post_edit)
+                master_path = None
+            elif step.action == "refresh":
+                refresh_transcript_with_auphonic(
+                    client=auphonic_client, logger=logger, **post_edit
+                )
+            elif step.action == "metadata":
+                generate_episode_metadata(client=openai_client, **post_edit)
+            elif step.action == "draft":
+                create_podbean_draft(client=podbean_client, **post_edit)
+            elif step.action == "prepare":
                 prepare_session_with_auphonic(client=auphonic_client, **common)
             elif step.action == "pre_render":
                 if _spoken_track_count(db_file, uid) >= 2:

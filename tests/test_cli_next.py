@@ -215,3 +215,57 @@ def test_status_done_has_no_command(harness):
 
     assert "Review the unpublished draft" in result.stdout
     assert "pod next" not in result.stdout
+
+
+def test_next_master_resolves_and_passes_path(harness):
+    session = harness.seed("waiting_for_finalize")
+    workspace = Path(harness.paths.workspaces_dir) / session.session_uid
+    workspace.mkdir(parents=True)
+    export = workspace / "sexdrunks_ep52_master.mp3"
+    export.write_bytes(b"x")
+
+    harness.invoke("next", "@1", "--master", "ep52")
+
+    assert harness.calls[0]["master_path"] == export
+
+
+def test_next_master_unresolvable_stops(harness):
+    harness.config = replace(
+        harness.config,
+        paths=replace(harness.config.paths, cubase_projects_root=Path("/nonexistent/cubase")),
+    )
+    harness.seed("waiting_for_finalize")
+
+    result = harness.invoke("next", "@1", "--master", "ep52")
+
+    assert result.exit_code == 1
+    assert "Stopped: No export found for ep52" in result.stdout
+    assert harness.calls == []
+
+
+def test_next_at_draft_prints_review_link(harness):
+    from podline.db import connect
+    from podline.repository import upsert_episode_metadata
+
+    session = harness.seed("draft_created")
+    upsert_episode_metadata(
+        harness.paths.db_file, session_uid=session.session_uid, title="T", description="D"
+    )
+    with connect(harness.paths.db_file) as connection:
+        connection.execute(
+            "UPDATE episodes SET podbean_post_id = '1', draft_url = 'https://example.test/draft'"
+        )
+        connection.commit()
+
+    result = harness.invoke("next", "@1")
+
+    assert result.exit_code == 0, result.output
+    assert "https://example.test/draft" in result.stdout
+
+
+def test_status_points_at_next_for_post_edit_steps(harness):
+    session = harness.seed("ready_for_draft")
+
+    result = harness.invoke("status", "@1")
+
+    assert f"pod next {session.session_uid} --config" in result.stdout

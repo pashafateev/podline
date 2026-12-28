@@ -7,7 +7,11 @@ from podline.auphonic import AuphonicError
 from podline.ingest import import_local_folder
 from podline.repository import get_session
 
-from test_workflow_s3 import WorkflowAuphonicClient
+from test_workflow_s3 import (
+    WorkflowAuphonicClient,
+    WorkflowOpenAIClient,
+    WorkflowPodbeanClient,
+)
 
 
 class RecordingAuphonicClient(WorkflowAuphonicClient):
@@ -161,7 +165,7 @@ def test_started_session_is_not_touched(
     assert client.started == []
 
 
-def test_post_edit_steps_are_left_for_the_operator_without_clients(
+def test_edit_stop_waits_without_a_master(
     app_config_factory, runtime_factory, session_factory, tmp_path
 ):
     config = app_config_factory(tmp_path)
@@ -173,3 +177,98 @@ def test_post_edit_steps_are_left_for_the_operator_without_clients(
     assert result.error is None
     assert result.step.action == "await_master"
     assert result.session.status == "waiting_for_finalize"
+
+
+class CountingPodbeanClient(WorkflowPodbeanClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.drafts = 0
+
+    def create_draft_episode(self, access_token, **kwargs):
+        self.drafts += 1
+        return super().create_draft_episode(access_token, **kwargs)
+
+
+@pytest.fixture
+def edited(flow):
+    """A session at the edit stop with an exported master in its workspace."""
+    config, paths, session, client = flow
+    result = _advance(flow)
+    assert result.session.status == "waiting_for_finalize"
+    export = Path(paths.workspaces_dir) / session.session_uid / "sexdrunks_ep99_master.wav"
+    export.write_bytes(b"edited-final-master")
+    return flow, export, CountingPodbeanClient()
+
+
+def test_master_runs_through_to_draft(edited):
+    flow, export, podbean = edited
+    client = flow[3]
+    seen = []
+
+    result = _advance(
+        flow,
+        master_path=export,
+        podbean_client=podbean,
+        openai_client=WorkflowOpenAIClient(),
+        on_step=lambda step: seen.append(step.action),
+    )
+
+    assert result.error is None
+    assert result.session.status == "draft_created"
+    assert result.step.action == "done"
+    assert "https://podbean.test/pb-flow" in result.step.reason
+    assert podbean.drafts == 1
+    assert len(client.single_created) == 1
+    assert seen == ["await_master", "refresh", "metadata", "draft"]
+
+
+def test_resume_after_metadata_failure_does_not_repeat_refresh(edited, monkeypatch):
+    flow, export, podbean = edited
+    client = flow[3]
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    failed = _advance(flow, master_path=export, podbean_client=podbean)
+
+    assert "OPENAI_API_KEY" in failed.error
+    assert failed.failed_step.action == "metadata"
+    assert failed.step.action == "metadata"
+    assert failed.session.status == "ready_for_draft"
+
+    result = _advance(
+        flow, podbean_client=podbean, openai_client=WorkflowOpenAIClient()
+    )
+
+    assert result.error is None
+    assert result.session.status == "draft_created"
+    assert len(client.single_created) == 1
+    assert podbean.drafts == 1
+
+
+def test_done_session_submits_nothing(edited):
+    flow, export, podbean = edited
+    _advance(
+        flow,
+        master_path=export,
+        podbean_client=podbean,
+        openai_client=WorkflowOpenAIClient(),
+    )
+
+    result = _advance(flow, podbean_client=podbean, openai_client=WorkflowOpenAIClient())
+
+    assert result.error is None
+    assert result.step.action == "done"
+    assert podbean.drafts == 1
+
+
+def test_master_rejected_when_not_waiting(flow, tmp_path):
+    client = flow[3]
+    export = tmp_path / "export.wav"
+    export.write_bytes(b"x")
+
+    result = _advance(flow, master_path=export)
+
+    assert result.error == (
+        "--master is only accepted while the session is waiting for the edited mix."
+    )
+    assert result.session.status == "queued"
+    assert client.tracks == []
