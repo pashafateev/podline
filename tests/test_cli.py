@@ -1,6 +1,7 @@
 from pathlib import Path
 from dataclasses import replace
 import logging
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -69,8 +70,8 @@ def _write_config(config_file: Path, runtime_home: Path, raw_root: Path) -> None
 
 
 def _unwrapped(output: str) -> str:
-    """CLI output without the error box's borders and line wrapping."""
-    return " ".join(output.replace("│", " ").split())
+    """CLI output without colors or the error box's borders and line wrapping."""
+    return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", output).replace("│", " ").split())
 
 
 def test_commands_start_without_any_config_file(monkeypatch, tmp_path: Path) -> None:
