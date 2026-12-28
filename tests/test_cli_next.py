@@ -494,3 +494,37 @@ def test_preview_reports_when_no_browser_opened(harness, monkeypatch):
     result = harness.invoke("next", "@1", "--preview")
 
     assert "Could not open a browser" in result.stdout
+
+
+def test_interrupt_during_draft_warns_to_check_podbean(harness, monkeypatch):
+    session = harness.seed("ready_for_draft")
+    monkeypatch.setattr(
+        cli,
+        "next_step",
+        lambda db_file, s: NextStep("draft", "x", ("podbean-draft", s.session_uid)),
+    )
+
+    def interrupt(_session):
+        raise KeyboardInterrupt
+
+    harness.outcome = interrupt
+
+    result = harness.invoke("next", "@1")
+
+    assert result.exit_code == 130
+    assert "Check Podbean for an existing draft before retrying" in result.stdout
+    assert f"pod status {session.session_uid}" in result.stdout
+
+
+def test_interrupt_before_draft_step_has_no_podbean_warning(harness):
+    harness.seed("queued")
+
+    def interrupt(_session):
+        raise KeyboardInterrupt
+
+    harness.outcome = interrupt
+
+    result = harness.invoke("next", "@1")
+
+    assert result.exit_code == 130
+    assert "Check Podbean" not in result.stdout

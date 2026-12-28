@@ -272,7 +272,9 @@ def _resolve_finalize_master(
     if master is not None:
         if not master.is_absolute() and master.parent == Path("."):
             cwd_candidate = master.resolve()
-            if cwd_candidate.exists():
+            # A directory of the same name (an `ep52/` Cubase project folder
+            # when run from the projects root) is not a master.
+            if cwd_candidate.is_file():
                 return cwd_candidate
 
             episode_match = re.fullmatch(r"ep(\d+)", master.name.lower())
@@ -869,6 +871,13 @@ def next_command(
             on_step=lambda step: typer.echo(f"→ {step.reason}"),
         )
     except KeyboardInterrupt:
+        latest = get_session(runtime_paths.db_file, uid) or session
+        if next_step(runtime_paths.db_file, latest).action == "draft":
+            # The draft may already have been accepted before the interrupt.
+            typer.echo(
+                "Check Podbean for an existing draft before retrying; "
+                "a retry submits a new one."
+            )
         typer.echo(f"Interrupted. Check: {format_command(('status', uid), config_arg)}")
         raise typer.Exit(code=130)
     except Exception as exc:  # anything a step did not report as its own error

@@ -106,3 +106,11 @@ def test_shortcut_without_root_uses_existing_lookup(tmp_path):
     )
     # Unmatched shortcuts keep the old behaviour: the value is returned as given.
     assert cli._resolve_finalize_master(config, Path("ep99"), workspace_dir=workspace) == Path("ep99")
+
+
+def test_episode_shortcut_resolves_when_run_from_the_projects_root(config, monkeypatch):
+    root = config.paths.cubase_projects_root
+    master = export(root / "ep52" / "Mixdown", "ep52.wav")
+    monkeypatch.chdir(root)
+
+    assert cli._resolve_finalize_master(config, Path("ep52")) == master
