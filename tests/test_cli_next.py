@@ -431,6 +431,7 @@ def test_next_finalizes_tracked_session_by_cozytrack_id(harness, ingest):
 
     result = harness.invoke("next", "ct-abc123", "--master", "ep52")
 
+    assert result.exception is None, result.output
     assert ingest == []
     assert harness.calls[0]["master_path"] == export
 

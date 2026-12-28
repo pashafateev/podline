@@ -24,7 +24,7 @@ Usage:
     python scripts/auphonic_remote_input_pilot.py --list-services
     python scripts/auphonic_remote_input_pilot.py --bucket podline-media --service <uuid>
     python scripts/auphonic_remote_input_pilot.py --bucket <bucket> [--region us-west-2]
-        [--expiry-seconds 120] [--skip-start] [--keep] [--config ~/podline/config.yaml]
+        [--expiry-seconds 120] [--skip-start] [--keep] [--config /path/to/config.yaml]
 """
 
 import argparse
@@ -50,7 +50,7 @@ POLL_INTERVAL_SECONDS = 10
 
 def main() -> int:
     args = _parse_args()
-    config = load_config(args.config.expanduser().resolve())
+    config = load_config(args.config)
     if not config.auphonic.api_key.strip():
         print("auphonic.api_key is missing in config; cannot run pilot")
         return 2
@@ -496,7 +496,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--expiry-seconds", type=int, default=120)
     parser.add_argument("--poll-minutes", type=int, default=5)
     parser.add_argument(
-        "--config", type=Path, default=Path.home() / "podline" / "config.yaml"
+        "--config", type=Path, default=None
     )
     parser.add_argument("--input-file", type=Path, default=None)
     parser.add_argument(
