@@ -9,6 +9,8 @@ import yaml
 class PathsConfig:
     raw_root: Path
     deliverables_root: Path
+    # Folder holding one Cubase project per episode: <root>/epNN/Mixdown/epNN.mp3
+    cubase_projects_root: Optional[Path] = None
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,12 @@ class EpisodeMetadataConfig:
 
 
 @dataclass(frozen=True)
+class WorkflowConfig:
+    # When true, `pod next` stops at the Auphonic edit page before rendering.
+    preview_before_render: bool = False
+
+
+@dataclass(frozen=True)
 class AppConfig:
     runtime_home: Path
     paths: PathsConfig
@@ -85,6 +93,7 @@ class AppConfig:
     episode_metadata: EpisodeMetadataConfig = field(
         default_factory=EpisodeMetadataConfig
     )
+    workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
 
 
 def _user_config_path() -> Path:
@@ -258,6 +267,11 @@ def _load_config_at(config_path: Path) -> AppConfig:
             deliverables_root=_config_path_value(
                 _require_nested(data, "paths", "deliverables_root"), base
             ),
+            cubase_projects_root=(
+                _config_path_value(data["paths"]["cubase_projects_root"], base)
+                if data["paths"].get("cubase_projects_root")
+                else None
+            ),
         ),
         polling=PollingConfig(
             interval_seconds=int(_require_nested(data, "polling", "interval_seconds")),
@@ -292,7 +306,25 @@ def _load_config_at(config_path: Path) -> AppConfig:
         storage=_load_storage_config(data),
         config_file=config_path,
         episode_metadata=_load_episode_metadata_config(data),
+        workflow=_load_workflow_config(data),
     )
+
+
+def _load_workflow_config(data: Dict[str, Any]) -> WorkflowConfig:
+    # This section decides whether paid rendering starts unattended, so a
+    # malformed value is an error rather than a silent default.
+    section = data.get("workflow")
+    if section is None:
+        section = {}
+    if not isinstance(section, dict):
+        raise ValueError("Config section workflow must be a mapping")
+    preview = section.get("preview_before_render", False)
+    if not isinstance(preview, bool):
+        raise ValueError(
+            "Config key workflow.preview_before_render must be true or false, "
+            f"got {preview!r}"
+        )
+    return WorkflowConfig(preview_before_render=preview)
 
 
 def _load_episode_metadata_config(data: Dict[str, Any]) -> EpisodeMetadataConfig:

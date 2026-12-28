@@ -76,7 +76,23 @@ Planned next steps
 - improve release verification after Podbean draft creation
 - evaluate whether external-service inputs are worth formalizing into the workflow; see `docs/open-issues.md`
 
-Current workflow
+Quick path
+```bash
+pod ct-list                  # find the recording
+pod next <cozytrack-id>      # ingest it, then prepare, apply offsets, render, build the Cubase workspace
+pod next @1 --master ep52    # after editing: finalize, refresh transcript, title/description, Podbean draft
+pod status @1                # shows the next step and the command for it at any time
+```
+
+- `pod next` runs every automatic step until you are needed, then stops and prints what to do. Re-running it resumes from the session's saved state and never repeats a completed step.
+- Add `--preview` to stop at the Auphonic edit page before any paid processing; run `pod next @1` (without the flag) to render. A run with an explicit `--preview` never starts rendering or any later step: on an already previewed session it re-opens the edit page, past the render stage it is refused, and it cannot be combined with `--master`. Offsets are applied once, before the preview, so changes you make on the edit page are kept. Set `workflow.preview_before_render: true` to preview by default; that default stops once, so the next plain `pod next @1` renders. Use `--no-preview` to skip it for one run.
+- `--master` is accepted only while the session is waiting for the edited mix. `--master ep52` looks for `<paths.cubase_projects_root>/ep52/Mixdown/ep52.<ext>` when that optional key is set, then the session workspace and `04_deliverables/masters/`.
+- When a step fails, `pod next` stops, prints the error and the manual command for the session's current state. It adds no recovery of its own; an interrupted render still needs `pod auphonic-sync --session <uid>`.
+- Given a Cozytrack session id instead of a tracked session, `pod next` ingests it first with the `pod ct-ingest` defaults. If ingest needs a decision (for example more than four active tracks), it stops and points at `pod ct-ingest <id> --list-tracks`. An already tracked recording is resumed by `@1`, its session uid, or its Cozytrack id; once it has an Auphonic production it is never re-ingested.
+- If a title and description are already saved but the transcript was not refreshed from the final master, `pod next` stops and offers both commands rather than discarding them.
+- The flow ends at an unpublished Podbean draft. Every command in the manual workflow below keeps working.
+
+Current workflow (manual steps)
 1. Ingest the session
 
 For Cozytrack (remote stems):

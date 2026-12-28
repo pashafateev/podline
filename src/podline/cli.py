@@ -7,6 +7,7 @@ import webbrowser
 
 import typer
 
+from podline.advance import MASTER_NOT_EXPECTED, RUNNABLE_ACTIONS, advance
 from podline.artifacts import (
     ArtifactError,
     apply_workspace_cleanup,
@@ -56,12 +57,18 @@ from podline.finalize import (
     finalize_session,
     get_episode_metadata,
 )
+from podline.guidance import format_command, next_step
 from podline.health import read_health_snapshot, write_health_snapshot
 from podline.ingest import IngestError, import_local_folder
 from podline.logging_setup import configure_logging
 from podline.paths import build_runtime_paths, ensure_runtime_dirs
 from podline.podbean import PodbeanError, create_podbean_draft
-from podline.repository import get_session, list_media_artifacts, list_sessions
+from podline.repository import (
+    get_session,
+    get_session_by_cozytrack_id,
+    list_media_artifacts,
+    list_sessions,
+)
 
 app = typer.Typer(help="podline automation CLI.")
 
@@ -356,12 +363,32 @@ def _resolve_finalize_master(
     if master is not None:
         if not master.is_absolute() and master.parent == Path("."):
             cwd_candidate = master.resolve()
-            if cwd_candidate.exists():
+            # A directory of the same name (an `ep52/` Cubase project folder
+            # when run from the projects root) is not a master.
+            if cwd_candidate.is_file():
                 return cwd_candidate
 
             episode_match = re.fullmatch(r"ep(\d+)", master.name.lower())
             if episode_match:
                 episode_number = int(episode_match.group(1))
+                cubase_root = getattr(loaded_config.paths, "cubase_projects_root", None)
+                mixdown_dir = None
+                if cubase_root is not None:
+                    shortcut = f"ep{episode_match.group(1)}"
+                    mixdown_dir = cubase_root / shortcut / "Mixdown"
+                    exports = sorted(
+                        path
+                        for path in (mixdown_dir.iterdir() if mixdown_dir.is_dir() else [])
+                        if path.is_file() and path.suffix.lower() in allowed_suffixes
+                    )
+                    named = [path for path in exports if path.stem.lower() == shortcut]
+                    if len(named) == 1:
+                        return named[0]
+                    if len(named) > 1:
+                        raise FinalizeError(
+                            f"Multiple exports matched shortcut {master.name} in {mixdown_dir}: "
+                            f"{', '.join(str(path) for path in named)}. Provide --master <path>."
+                        )
                 candidates = sorted(
                     path
                     for directory in search_dirs
@@ -379,6 +406,18 @@ def _resolve_finalize_master(
                 if len(candidates) > 1:
                     raise FinalizeError(
                         f"Multiple masters matched shortcut {master.name} in {', '.join(str(d) for d in search_dirs)}. Provide --master <filename> or --master <path>."
+                    )
+                if mixdown_dir is not None:
+                    expected = mixdown_dir / f"{shortcut}.mp3"
+                    choices = (
+                        " Other exports there: "
+                        + ", ".join(str(path) for path in exports)
+                        + ". Pass one with --master <path>."
+                        if exports
+                        else ""
+                    )
+                    raise FinalizeError(
+                        f"No export found for {master.name}; expected {expected}.{choices}"
                     )
 
             for directory in search_dirs:
@@ -785,6 +824,220 @@ def status(
                 ),
             ],
         )
+
+    step = next_step(runtime_paths.db_file, session)
+    next_items = [("next", step.reason)]
+    command = _next_command(step, session.session_uid, _config_arg(config))
+    if command:
+        next_items.append(("command", command))
+    for label, args in step.choices:
+        next_items.append((label, format_command(args, _config_arg(config))))
+    _print_section("Next", next_items)
+
+
+def _config_arg(config: Optional[Path]) -> Optional[str]:
+    return str(config) if config is not None else None
+
+
+def _next_command(step, session_uid: str, config_arg: Optional[str]) -> Optional[str]:
+    """The command that moves the session on: `pod next` when it can, else manual."""
+    if step.action in RUNNABLE_ACTIONS:
+        return format_command(("next", session_uid), config_arg)
+    if step.action == "await_master":
+        return format_command(("next", session_uid, "--master", "EXPORT"), config_arg)
+    if step.manual:
+        return format_command(step.manual, config_arg)
+    return None
+
+
+@app.command("next")
+def next_command(
+    session_uid: str,
+    preview: Optional[bool] = typer.Option(
+        None,
+        "--preview/--no-preview",
+        help="Stop at the Auphonic edit page before rendering. Defaults to workflow.preview_before_render.",
+    ),
+    master: Optional[Path] = typer.Option(
+        None, "--master", help="Finished export or episode shortcut, once editing is done."
+    ),
+    debug: bool = typer.Option(False, "--debug", help="Enable debug logging."),
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Path to config.yaml, or personal for ~/podline-personal/config.yaml."
+    ),
+) -> None:
+    """Run every automatic step until you are needed."""
+    config_path = _resolve_config_path(config)
+    loaded_config, runtime_paths, logger = _bootstrap(config_path, debug=debug)
+    config_arg = _config_arg(config)
+    if preview is True and master is not None:
+        typer.echo(
+            "--preview and --master cannot be combined: --preview only applies "
+            "before the Auphonic render."
+        )
+        raise typer.Exit(code=1)
+    session = _resolve_session_arg(runtime_paths, session_uid)
+    is_alias = session_uid == "latest" or session_uid.startswith("@")
+    named_by_cozytrack_id = False
+    if session is None and not is_alias:
+        # An already tracked recording, named by its Cozytrack id.
+        session = get_session_by_cozytrack_id(runtime_paths.db_file, session_uid)
+        named_by_cozytrack_id = session is not None
+    # Ingest an untracked id. Also re-run it for a tracked recording that is
+    # still queued: ingest heals a partially registered session, and with no
+    # production yet its role reconciliation is safe. Once a production
+    # exists the session is resumed as-is.
+    needs_ingest = (
+        not is_alias
+        and master is None
+        and bool(loaded_config.cozytrack.api_key)
+        and (
+            session is None
+            or (named_by_cozytrack_id and session.status == "queued")
+        )
+    )
+    if session is None and master is not None:
+        # Never ingest on a run that could not use --master anyway.
+        typer.echo(MASTER_NOT_EXPECTED)
+        typer.secho(
+            f"✖ Session not found: {session_uid}", fg=typer.colors.RED, bold=True
+        )
+        raise typer.Exit(code=1)
+    if needs_ingest:
+        try:
+            session = cozytrack_ingest_session(
+                config=loaded_config,
+                runtime_paths=runtime_paths,
+                db_file=runtime_paths.db_file,
+                cozytrack_session_id=session_uid,
+                name_override=None,
+                excluded_track_selectors=[],
+                logger=logger,
+            )
+        except (CozytrackError, CozytrackIngestError) as exc:
+            logger.error("Cozytrack ingest failed for %s: %s", session_uid, exc)
+            typer.echo(f"Stopped: {exc}")
+            manual = format_command(("ct-ingest", session_uid, "--list-tracks"), config_arg)
+            typer.echo(f"Run manually: {manual}")
+            raise typer.Exit(code=1)
+        typer.echo(
+            f"→ Ingested Cozytrack session {session_uid} as {session.session_uid}"
+        )
+    if session is None:
+        typer.secho(
+            f"✖ Session not found: {session_uid}", fg=typer.colors.RED, bold=True
+        )
+        raise typer.Exit(code=1)
+    uid = session.session_uid
+
+    def show_command(label: str, step) -> None:
+        command = _next_command(step, uid, config_arg)
+        if command:
+            typer.echo(f"{label}: {command}")
+        for choice, args in step.choices:
+            typer.echo(f"{choice}: {format_command(args, config_arg)}")
+
+    def show_stopped(error: str, step) -> None:
+        # After a failure, name the manual command for the saved state; `pod
+        # next` would only repeat the step that just failed.
+        typer.echo(f"Stopped: {error}")
+        if step.action == "draft":
+            typer.echo(
+                "Check Podbean for an existing draft before retrying; "
+                "a retry submits a new one."
+            )
+        if step.manual:
+            typer.echo(f"Run manually: {format_command(step.manual, config_arg)}")
+
+    master_path = None
+    if master is not None:
+        if session.status != "waiting_for_finalize":
+            typer.echo(MASTER_NOT_EXPECTED)
+            step = next_step(runtime_paths.db_file, session)
+            typer.echo(step.reason)
+            show_command("Next", step)
+            raise typer.Exit(code=1)
+        try:
+            master_path = _resolve_finalize_master(
+                loaded_config, master, workspace_dir=workspace_path_for(runtime_paths, uid)
+            )
+        except FinalizeError as exc:
+            typer.echo(f"Stopped: {exc}")
+            raise typer.Exit(code=1)
+
+    # An explicit --preview always stops at the edit page, even when the
+    # session was previewed before; the configured default only applies until
+    # the stop has been reached once.
+    preview_again = preview is True
+    if preview is None:
+        preview = loaded_config.workflow.preview_before_render
+
+    try:
+        result = advance(
+            config=loaded_config,
+            runtime_paths=runtime_paths,
+            session=session,
+            preview=preview,
+            preview_again=preview_again,
+            master_path=master_path,
+            logger=logger,
+            on_step=lambda step: typer.echo(f"→ {step.reason}"),
+        )
+    except KeyboardInterrupt:
+        latest = get_session(runtime_paths.db_file, uid) or session
+        if next_step(runtime_paths.db_file, latest).action == "draft":
+            # The draft may already have been accepted before the interrupt.
+            typer.echo(
+                "Check Podbean for an existing draft before retrying; "
+                "a retry submits a new one."
+            )
+        typer.echo(f"Interrupted. Check: {format_command(('status', uid), config_arg)}")
+        raise typer.Exit(code=130)
+    except Exception as exc:  # anything a step did not report as its own error
+        logger.exception("pod next stopped unexpectedly for %s", uid)
+        latest = get_session(runtime_paths.db_file, uid) or session
+        show_stopped(str(exc) or type(exc).__name__, next_step(runtime_paths.db_file, latest))
+        raise typer.Exit(code=1)
+
+    step = result.step
+    if result.error and result.failed_step is None:
+        # The request was refused before any step ran.
+        typer.echo(result.error)
+        typer.echo(step.reason)
+        show_command("Next", step)
+        raise typer.Exit(code=1)
+    if result.error:
+        logger.error("pod next stopped for %s: %s", uid, result.error)
+        show_stopped(result.error, step)
+        raise typer.Exit(code=1)
+
+    _print_header("Next")
+    _print_key_values(
+        [("session_uid", uid), ("status", _format_status(result.session.status))]
+    )
+    if result.preview_url:
+        # Print the link before trying the browser: the session is already
+        # marked previewed, so the operator must always be able to reach it.
+        typer.echo(f"Preview: {result.preview_url}")
+        try:
+            opened = webbrowser.open(result.preview_url)
+        except Exception:
+            opened = False
+        if not opened:
+            typer.echo("Could not open a browser; open the link above yourself.")
+        typer.echo("Check the tracks and offsets, then render.")
+        show_command("Next", step)
+        return
+    if step.action == "await_master":
+        typer.echo(f"Workspace: {workspace_path_for(runtime_paths, uid)}")
+        typer.echo(step.reason)
+        show_command("Next", step)
+        return
+    typer.echo(step.reason)
+    if step.action == "done":
+        return
+    show_command("Run manually", step)
+    raise typer.Exit(code=1)
 
 
 @app.command()

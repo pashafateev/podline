@@ -1,5 +1,7 @@
 paths:
   raw_root: /Volumes/Music/Podcast/Sex Drunks/02_recordings
+  # Optional. `--master ep52` then resolves <root>/ep52/Mixdown/ep52.mp3
+  # cubase_projects_root: ~/Documents/Steinberg/Cubase/Projects/my-podcast
 
 auphonic:
   enabled: true
@@ -33,3 +35,6 @@ storage:
   # AWS named profile with long-term keys (scripts/setup_iam_users.sh
   # creates the scoped 'podline' user). Empty uses the default chain.
   profile: podline
+workflow:
+  # true: `pod next` stops at the Auphonic edit page before paid rendering
+  preview_before_render: false

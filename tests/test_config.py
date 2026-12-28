@@ -232,6 +232,74 @@ def test_load_config_accepts_safe_download_subdir(tmp_path: Path) -> None:
     assert config.cozytrack.download_subdir == "cozytrack"
 
 
+def _minimal_config(tmp_path: Path, extra: str = "") -> Path:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        """
+runtime_home: /tmp/podline
+paths:
+  raw_root: /tmp/raw
+  deliverables_root: /tmp/deliverables
+polling:
+  interval_seconds: 30
+notifications:
+  enabled: true
+auphonic:
+  enabled: false
+  api_key: ""
+  base_url: https://auphonic.example/api
+  request_timeout_seconds: 600
+  poll_interval_seconds: 10
+  max_poll_attempts: 180
+  preset_ids: {}
+podbean:
+  enabled: false
+  client_id: ""
+  client_secret: ""
+  base_url: https://api.podbean.example/v1
+  podcast_id: ""
+""".strip()
+        + "\n"
+        + extra,
+        encoding="utf-8",
+    )
+    return config_file
+
+
+def test_workflow_preview_defaults_false(tmp_path: Path) -> None:
+    config = load_config(_minimal_config(tmp_path))
+
+    assert config.workflow.preview_before_render is False
+
+
+def test_workflow_preview_read_from_yaml(tmp_path: Path) -> None:
+    config = load_config(
+        _minimal_config(tmp_path, "workflow:\n  preview_before_render: true\n")
+    )
+
+    assert config.workflow.preview_before_render is True
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "workflow: true\n",
+        "workflow: [preview_before_render]\n",
+        'workflow:\n  preview_before_render: "false"\n',
+        "workflow:\n  preview_before_render: 1\n",
+    ],
+)
+def test_malformed_workflow_config_is_rejected(tmp_path: Path, section: str) -> None:
+    with pytest.raises(ValueError, match="workflow"):
+        load_config(_minimal_config(tmp_path, section))
+
+
+def test_empty_workflow_section_uses_default(tmp_path: Path) -> None:
+    config = load_config(_minimal_config(tmp_path, "workflow:\n"))
+
+    assert config.workflow.preview_before_render is False
+
+
 def _fake_home(monkeypatch, tmp_path: Path) -> Path:
     home = tmp_path / "home"
     home.mkdir()
