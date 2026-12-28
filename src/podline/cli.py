@@ -273,6 +273,24 @@ def _resolve_finalize_master(
             episode_match = re.fullmatch(r"ep(\d+)", master.name.lower())
             if episode_match:
                 episode_number = int(episode_match.group(1))
+                cubase_root = getattr(loaded_config.paths, "cubase_projects_root", None)
+                mixdown_dir = None
+                if cubase_root is not None:
+                    shortcut = f"ep{episode_match.group(1)}"
+                    mixdown_dir = cubase_root / shortcut / "Mixdown"
+                    exports = sorted(
+                        path
+                        for path in (mixdown_dir.iterdir() if mixdown_dir.is_dir() else [])
+                        if path.is_file() and path.suffix.lower() in allowed_suffixes
+                    )
+                    named = [path for path in exports if path.stem.lower() == shortcut]
+                    if len(named) == 1:
+                        return named[0]
+                    if len(named) > 1:
+                        raise FinalizeError(
+                            f"Multiple exports matched shortcut {master.name} in {mixdown_dir}: "
+                            f"{', '.join(str(path) for path in named)}. Provide --master <path>."
+                        )
                 candidates = sorted(
                     path
                     for directory in search_dirs
@@ -290,6 +308,18 @@ def _resolve_finalize_master(
                 if len(candidates) > 1:
                     raise FinalizeError(
                         f"Multiple masters matched shortcut {master.name} in {', '.join(str(d) for d in search_dirs)}. Provide --master <filename> or --master <path>."
+                    )
+                if mixdown_dir is not None:
+                    expected = mixdown_dir / f"{shortcut}.mp3"
+                    choices = (
+                        " Other exports there: "
+                        + ", ".join(str(path) for path in exports)
+                        + ". Pass one with --master <path>."
+                        if exports
+                        else ""
+                    )
+                    raise FinalizeError(
+                        f"No export found for {master.name}; expected {expected}.{choices}"
                     )
 
             for directory in search_dirs:
