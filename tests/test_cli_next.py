@@ -459,3 +459,38 @@ def test_explicit_preview_past_render_reports_and_exits_nonzero(harness):
     assert result.exit_code == 1
     assert "--preview only applies before the Auphonic render." in result.stdout
     assert f"pod next {session.session_uid}" in result.stdout
+
+
+def test_preview_url_is_printed_even_if_the_browser_fails(harness, monkeypatch):
+    session = harness.seed("auphonic_previewed", auphonic_production_id="prod-1")
+    harness.outcome = lambda s: AdvanceResult(
+        session=s,
+        step=next_step(harness.paths.db_file, s),
+        preview_url="https://example.test/edit/prod-1",
+    )
+
+    def broken_browser(url):
+        raise cli.webbrowser.Error("no browser")
+
+    monkeypatch.setattr(cli.webbrowser, "open", broken_browser)
+
+    result = harness.invoke("next", "@1", "--preview")
+
+    assert result.exit_code == 0, result.output
+    assert "https://example.test/edit/prod-1" in result.stdout
+    assert "Could not open a browser" in result.stdout
+    assert f"pod next {session.session_uid}" in result.stdout
+
+
+def test_preview_reports_when_no_browser_opened(harness, monkeypatch):
+    harness.seed("auphonic_previewed", auphonic_production_id="prod-1")
+    harness.outcome = lambda s: AdvanceResult(
+        session=s,
+        step=next_step(harness.paths.db_file, s),
+        preview_url="https://example.test/edit/prod-1",
+    )
+    monkeypatch.setattr(cli.webbrowser, "open", lambda url: False)
+
+    result = harness.invoke("next", "@1", "--preview")
+
+    assert "Could not open a browser" in result.stdout

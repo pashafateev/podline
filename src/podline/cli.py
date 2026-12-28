@@ -894,8 +894,15 @@ def next_command(
         [("session_uid", uid), ("status", _format_status(result.session.status))]
     )
     if result.preview_url:
-        webbrowser.open(result.preview_url)
+        # Print the link before trying the browser: the session is already
+        # marked previewed, so the operator must always be able to reach it.
         typer.echo(f"Preview: {result.preview_url}")
+        try:
+            opened = webbrowser.open(result.preview_url)
+        except Exception:
+            opened = False
+        if not opened:
+            typer.echo("Could not open a browser; open the link above yourself.")
         typer.echo("Check the tracks and offsets, then render.")
         show_command("Next", step)
         return

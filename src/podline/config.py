@@ -155,12 +155,20 @@ def load_config(config_path: Path) -> AppConfig:
 
 
 def _load_workflow_config(data: Dict[str, Any]) -> WorkflowConfig:
-    section = data.get("workflow") or {}
-    if not isinstance(section, dict):
+    # This section decides whether paid rendering starts unattended, so a
+    # malformed value is an error rather than a silent default.
+    section = data.get("workflow")
+    if section is None:
         section = {}
-    return WorkflowConfig(
-        preview_before_render=bool(section.get("preview_before_render", False)),
-    )
+    if not isinstance(section, dict):
+        raise ValueError("Config section workflow must be a mapping")
+    preview = section.get("preview_before_render", False)
+    if not isinstance(preview, bool):
+        raise ValueError(
+            "Config key workflow.preview_before_render must be true or false, "
+            f"got {preview!r}"
+        )
+    return WorkflowConfig(preview_before_render=preview)
 
 
 def _load_episode_metadata_config(data: Dict[str, Any]) -> EpisodeMetadataConfig:

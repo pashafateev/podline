@@ -278,3 +278,23 @@ def test_workflow_preview_read_from_yaml(tmp_path: Path) -> None:
     )
 
     assert config.workflow.preview_before_render is True
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "workflow: true\n",
+        "workflow: [preview_before_render]\n",
+        'workflow:\n  preview_before_render: "false"\n',
+        "workflow:\n  preview_before_render: 1\n",
+    ],
+)
+def test_malformed_workflow_config_is_rejected(tmp_path: Path, section: str) -> None:
+    with pytest.raises(ValueError, match="workflow"):
+        load_config(_minimal_config(tmp_path, section))
+
+
+def test_empty_workflow_section_uses_default(tmp_path: Path) -> None:
+    config = load_config(_minimal_config(tmp_path, "workflow:\n"))
+
+    assert config.workflow.preview_before_render is False
