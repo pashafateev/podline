@@ -1406,6 +1406,9 @@ def test_auphonic_offset_correct_drift_previews_without_uploading(
 
     def fake_preview(**kwargs):
         calls.append(("preview", kwargs["out_dir"].name))
+        assert {
+            role: path.name for role, path in kwargs["corrected_tracks"].items()
+        } == {"guest2": "Tr3_drift_corrected.flac"}
         out_dir = kwargs["out_dir"]
         return DriftPreviewResult(
             corrected_path=out_dir / "Tr3_drift_corrected.flac",
@@ -1416,6 +1419,10 @@ def test_auphonic_offset_correct_drift_previews_without_uploading(
         )
 
     monkeypatch.setattr(cli_module, "preview_drift_correction", fake_preview)
+    monkeypatch.setattr(
+        cli_module, "ensure_corrected_track",
+        lambda **kwargs: kwargs["out_dir"] / "Tr3_drift_corrected.flac",
+    )
     monkeypatch.setattr(
         cli_module, "apply_drift_corrections",
         lambda **kwargs: pytest.fail("preview must not apply"),

@@ -1456,19 +1456,19 @@ def _run_drift_correction(
             )
             for filename in filenames
         ]
+        corrections = [
+            (
+                plan,
+                ensure_corrected_track(
+                    config=loaded_config,
+                    runtime_paths=runtime_paths,
+                    plan=plan,
+                    out_dir=out_dir_for(plan),
+                ),
+            )
+            for plan in plans
+        ]
         if apply:
-            corrections = [
-                (
-                    plan,
-                    ensure_corrected_track(
-                        config=loaded_config,
-                        runtime_paths=runtime_paths,
-                        plan=plan,
-                        out_dir=out_dir_for(plan),
-                    ),
-                )
-                for plan in plans
-            ]
             result = apply_drift_corrections(
                 config=loaded_config,
                 runtime_paths=runtime_paths,
@@ -1483,6 +1483,10 @@ def _run_drift_correction(
                     runtime_paths=runtime_paths,
                     plan=plan,
                     out_dir=out_dir_for(plan),
+                    corrected_tracks={
+                        other.diagnosis.asset.role: path
+                        for other, path in corrections
+                    },
                 )
                 for plan in plans
             ]

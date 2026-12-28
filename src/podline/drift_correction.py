@@ -324,9 +324,15 @@ def preview_drift_correction(
     runtime_paths: RuntimePaths,
     plan: DriftCorrectionPlan,
     out_dir: Path,
+    corrected_tracks: Optional[Dict[str, Path]] = None,
     duration_probe: DurationProbe = probe_audio_duration_from_packets,
 ) -> DriftPreviewResult:
-    """Render the corrected track and before/after clips. Uploads nothing."""
+    """Render the corrected track and before/after clips. Uploads nothing.
+
+    ``corrected_tracks`` maps role to rendered file for every track being
+    corrected together. The after clips use them for the other speakers too;
+    otherwise those speakers' own drift would still be heard there.
+    """
     source = _materialize(config, runtime_paths, plan.diagnosis.asset)
     corrected_path = ensure_corrected_track(
         config=config,
@@ -352,13 +358,18 @@ def preview_drift_correction(
     other_paths = [
         (_materialize(config, runtime_paths, asset), offset) for asset, offset in others
     ]
+    corrected_tracks = corrected_tracks or {}
+    corrected_other_paths = [
+        (corrected_tracks.get(asset.role, path), offset)
+        for (asset, _offset), (path, offset) in zip(others, other_paths)
+    ]
     target_activity = _shift_activity(
         speech_activity_from_levels(measure_speech_levels(corrected_path)),
         plan.start_offset_seconds,
     )
     other_activity = [
         _shift_activity(speech_activity_from_levels(measure_speech_levels(path)), offset)
-        for path, offset in other_paths
+        for path, offset in corrected_other_paths
     ]
     earliest = max(plan.start_offset_seconds, *(offset for _p, offset in other_paths))
     timeline_end = plan.reference.duration_seconds
@@ -377,13 +388,16 @@ def preview_drift_correction(
         label = f"{int(start) // 60:02d}m{int(start) % 60:02d}s"
         before = out_dir / f"{label}_before.mp3"
         after = out_dir / f"{label}_after.mp3"
-        for target_path, clip_path in ((source, before), (corrected_path, after)):
+        for target_path, mix_paths, clip_path in (
+            (source, other_paths, before),
+            (corrected_path, corrected_other_paths, after),
+        ):
             _render_check_clip(
                 clip_path,
                 start=start,
                 target=(target_path, plan.start_offset_seconds),
-                reference=other_paths[0],
-                others=other_paths[1:],
+                reference=mix_paths[0],
+                others=mix_paths[1:],
             )
         clips.append(CheckClip(start, before, after))
     return DriftPreviewResult(

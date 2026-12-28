@@ -1691,3 +1691,60 @@ def test_stored_input_matches_key_in_the_forms_auphonic_may_return(stored) -> No
 )
 def test_stored_input_rejects_other_files(stored) -> None:
     assert not stored_input_matches_key(stored, KEY)
+
+
+def test_multi_track_preview_uses_every_correction_in_after_clips(
+    app_config_factory, runtime_factory, session_factory, artifact_registrar, tmp_path, monkeypatch
+) -> None:
+    import podline.drift_correction as drift_module
+
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    session, cozytrack = _episode_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar,
+        tracks=TWO_DRIFTING_TRACKS,
+    )
+    plans = _two_drifting_plans(
+        config, runtime_paths, session, cozytrack, ["Tr2.webm", "Tr3.webm"]
+    )
+    corrected = {}
+    for plan in plans:
+        path = tmp_path / "check" / plan.corrected_filename
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"corrected")
+        corrected[plan.diagnosis.asset.role] = path
+    monkeypatch.setattr(
+        drift_module, "ensure_corrected_track",
+        lambda *, plan, **kwargs: corrected[plan.diagnosis.asset.role],
+    )
+    monkeypatch.setattr(drift_module, "measure_speech_levels", lambda path: [])
+    monkeypatch.setattr(drift_module, "choose_check_windows", lambda **kwargs: [4500.0])
+    mixes = {}
+
+    def record_mix(destination, *, start, target, reference, others):
+        mixes[destination.name] = [
+            (path.name, offset) for path, offset in [target, reference, *others]
+        ]
+
+    monkeypatch.setattr(drift_module, "_render_check_clip", record_mix)
+
+    drift_module.preview_drift_correction(
+        config=config,
+        runtime_paths=runtime_paths,
+        plan=plans[1],
+        out_dir=tmp_path / "check",
+        corrected_tracks=corrected,
+        duration_probe=lambda path: plans[1].target_duration_seconds,
+    )
+
+    # Both guests are uncorrected before, and both corrected after.
+    assert mixes["75m00s_before.mp3"] == [
+        ("Tr3.webm", pytest.approx(2.212)),
+        ("Tr1.webm", 0.0),
+        ("Tr2.webm", pytest.approx(1.084)),
+    ]
+    assert mixes["75m00s_after.mp3"] == [
+        ("Tr3_drift_corrected.flac", pytest.approx(2.212)),
+        ("Tr1.webm", 0.0),
+        ("Tr2_drift_corrected.flac", pytest.approx(1.084)),
+    ]
