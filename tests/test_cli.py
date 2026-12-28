@@ -142,6 +142,17 @@ def test_invalid_yaml_error_does_not_print_config_contents(
     assert "sk-secret" not in _unwrapped(result.output)
 
 
+def test_default_config_path_defers_to_loader(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(cli_module.Path, "home", lambda: tmp_path)
+
+    config_path = cli_module._resolve_config_path(None)
+
+    assert config_path is None
+    config = cli_module._load_cli_config(config_path)
+    assert config.config_file == tmp_path / ".config" / "podline" / "config.yaml"
+    assert config.runtime_home == tmp_path / "podline"
+
+
 def test_personal_config_alias_uses_separate_runtime_and_local_override(
     monkeypatch, tmp_path: Path
 ) -> None:
