@@ -433,3 +433,29 @@ def test_next_finalizes_tracked_session_by_cozytrack_id(harness, ingest):
 
     assert ingest == []
     assert harness.calls[0]["master_path"] == export
+
+
+def test_preview_with_master_is_rejected_before_anything_runs(harness, ingest):
+    harness.seed("waiting_for_finalize")
+
+    result = harness.invoke("next", "@1", "--preview", "--master", "ep52")
+
+    assert result.exit_code == 1
+    assert "--preview and --master cannot be combined" in result.stdout
+    assert harness.calls == []
+    assert ingest == []
+
+
+def test_explicit_preview_past_render_reports_and_exits_nonzero(harness):
+    session = harness.seed("ready_for_draft")
+    harness.outcome = lambda s: AdvanceResult(
+        session=s,
+        step=next_step(harness.paths.db_file, s),
+        error="--preview only applies before the Auphonic render.",
+    )
+
+    result = harness.invoke("next", "@1", "--preview")
+
+    assert result.exit_code == 1
+    assert "--preview only applies before the Auphonic render." in result.stdout
+    assert f"pod next {session.session_uid}" in result.stdout

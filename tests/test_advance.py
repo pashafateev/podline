@@ -313,3 +313,64 @@ def test_explicit_preview_on_previewed_session_never_renders(flow):
     assert result.preview_url == "https://example.test/edit/prod-flow"
     assert client.started == []
     assert client.offset_updates == updates_before
+
+
+def test_explicit_preview_after_editing_runs_nothing(edited):
+    from podline.finalize import finalize_session
+
+    flow, export, podbean = edited
+    config, paths, session, client = flow
+    finalize_session(
+        config=config,
+        runtime_paths=paths,
+        db_file=paths.db_file,
+        session=get_session(paths.db_file, session.session_uid),
+        master_path=export,
+    )
+
+    result = _advance(
+        flow,
+        preview=True,
+        preview_again=True,
+        podbean_client=podbean,
+        openai_client=WorkflowOpenAIClient(),
+    )
+
+    assert result.error == "--preview only applies before the Auphonic render."
+    assert result.session.status == "ready_for_draft"
+    assert client.single_created == []
+    assert podbean.drafts == 0
+
+
+def test_explicit_preview_with_master_runs_nothing(edited):
+    flow, export, podbean = edited
+    client = flow[3]
+
+    result = _advance(
+        flow,
+        preview=True,
+        preview_again=True,
+        master_path=export,
+        podbean_client=podbean,
+        openai_client=WorkflowOpenAIClient(),
+    )
+
+    assert result.error == "--preview only applies before the Auphonic render."
+    assert result.session.status == "waiting_for_finalize"
+    assert client.single_created == []
+    assert podbean.drafts == 0
+
+
+def test_configured_preview_default_does_not_block_post_edit_steps(edited):
+    flow, export, podbean = edited
+
+    result = _advance(
+        flow,
+        preview=True,
+        master_path=export,
+        podbean_client=podbean,
+        openai_client=WorkflowOpenAIClient(),
+    )
+
+    assert result.error is None
+    assert result.session.status == "draft_created"

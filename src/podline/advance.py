@@ -38,6 +38,8 @@ _STEP_ERRORS = (
 RUNNABLE_ACTIONS = frozenset(
     {"prepare", "pre_render", "render", "refresh", "metadata", "draft"}
 )
+PREVIEW_NOT_APPLICABLE = "--preview only applies before the Auphonic render."
+_PREVIEWABLE_ACTIONS = frozenset({"prepare", "pre_render", "render"})
 MASTER_NOT_EXPECTED = (
     "--master is only accepted while the session is waiting for the edited mix."
 )
@@ -78,6 +80,13 @@ def advance(
     def stopped(**extra) -> AdvanceResult:
         latest = current()
         return AdvanceResult(session=latest, step=next_step(db_file, latest), **extra)
+
+    if preview_again:
+        # An explicit preview request must never run paid or outward steps:
+        # refuse it anywhere past the render stage, and alongside a master.
+        first = next_step(db_file, current())
+        if master_path is not None or first.action not in _PREVIEWABLE_ACTIONS:
+            return stopped(error=PREVIEW_NOT_APPLICABLE)
 
     if master_path is not None:
         first = next_step(db_file, current())

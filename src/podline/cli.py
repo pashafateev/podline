@@ -766,6 +766,12 @@ def next_command(
     config_path = _resolve_config_path(config)
     loaded_config, runtime_paths, logger = _bootstrap(config_path, debug=debug)
     config_arg = _config_arg(config)
+    if preview is True and master is not None:
+        typer.echo(
+            "--preview and --master cannot be combined: --preview only applies "
+            "before the Auphonic render."
+        )
+        raise typer.Exit(code=1)
     session = _resolve_session_arg(runtime_paths, session_uid)
     if session is None and session_uid != "latest" and not session_uid.startswith("@"):
         # An already tracked recording, named by its Cozytrack id. Resume it
@@ -872,6 +878,12 @@ def next_command(
         raise typer.Exit(code=1)
 
     step = result.step
+    if result.error and result.failed_step is None:
+        # The request was refused before any step ran.
+        typer.echo(result.error)
+        typer.echo(step.reason)
+        show_command("Next", step)
+        raise typer.Exit(code=1)
     if result.error:
         logger.error("pod next stopped for %s: %s", uid, result.error)
         show_stopped(result.error, step)
