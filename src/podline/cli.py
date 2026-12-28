@@ -4,7 +4,6 @@ from typing import List, Optional
 import webbrowser
 
 import typer
-import yaml
 
 from podline.artifacts import (
     ArtifactError,
@@ -202,7 +201,7 @@ def _resolve_config_path(config: Optional[Path]) -> Optional[Path]:
 def _load_cli_config(config_path: Optional[Path]):
     try:
         return load_config(config_path)
-    except (OSError, ValueError, yaml.YAMLError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         raise typer.BadParameter(
             f"Could not load configuration: {exc}", param_hint="--config"
         ) from exc

@@ -68,10 +68,78 @@ def _write_config(config_file: Path, runtime_home: Path, raw_root: Path) -> None
     )
 
 
-def test_default_config_path_points_at_podline_checkout(monkeypatch, tmp_path: Path) -> None:
+def _unwrapped(output: str) -> str:
+    """CLI output without the error box's borders and line wrapping."""
+    return " ".join(output.replace("│", " ").split())
+
+
+def test_commands_start_without_any_config_file(monkeypatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    elsewhere = tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+    # A config in the current directory must not be picked up by accident.
+    _write_config(elsewhere / "config.yaml", elsewhere / "wrong", tmp_path / "raw")
+    monkeypatch.setattr(cli_module.Path, "home", lambda: home)
+    monkeypatch.chdir(elsewhere)
+
+    for command in ("init", "list", "health"):
+        result = runner.invoke(app, [command])
+        assert result.exit_code == 0, result.output
+
+    assert (home / "podline" / "state" / "state.db").is_file()
+    assert not (elsewhere / "wrong").exists()
+
+
+@pytest.mark.parametrize("command", [["init"], ["reset-db", "--yes"]])
+def test_partial_personal_config_never_touches_default_database(
+    monkeypatch, tmp_path: Path, command
+) -> None:
+    monkeypatch.setattr(cli_module.Path, "home", lambda: tmp_path)
+    default_db = tmp_path / "podline" / "state" / "state.db"
+    default_db.parent.mkdir(parents=True)
+    default_db.write_bytes(b"main account data")
+    personal_dir = tmp_path / "podline-personal"
+    personal_dir.mkdir()
+    (personal_dir / "config.yaml").write_text(
+        "notifications:\n  enabled: false\n", encoding="utf-8"
+    )
+
+    result = runner.invoke(app, [*command, "--config", "personal"])
+
+    assert result.exit_code == 0, result.output
+    assert (personal_dir / "state" / "state.db").is_file()
+    assert default_db.read_bytes() == b"main account data"
+
+
+def test_missing_explicit_config_fails_without_falling_back(
+    monkeypatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(cli_module.Path, "home", lambda: tmp_path)
 
-    assert cli_module._resolve_config_path(None) == tmp_path / "podline" / "config.yaml"
+    result = runner.invoke(app, ["init", "--config", str(tmp_path / "nope.yaml")])
+
+    assert result.exit_code == 2
+    assert "not found" in _unwrapped(result.output)
+    assert not (tmp_path / "podline").exists()
+
+
+@pytest.mark.parametrize("name", ["config.yaml", "config.local.yaml"])
+def test_invalid_yaml_error_does_not_print_config_contents(
+    monkeypatch, tmp_path: Path, name: str
+) -> None:
+    monkeypatch.setattr(cli_module.Path, "home", lambda: tmp_path)
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("", encoding="utf-8")
+    (tmp_path / name).write_text(
+        'auphonic:\n  api_key: "sk-secret-value\n  enabled: true\n', encoding="utf-8"
+    )
+
+    result = runner.invoke(app, ["init", "--config", str(config_file)])
+
+    assert result.exit_code == 2
+    assert "not valid YAML" in _unwrapped(result.output)
+    assert "sk-secret" not in _unwrapped(result.output)
 
 
 def test_personal_config_alias_uses_separate_runtime_and_local_override(

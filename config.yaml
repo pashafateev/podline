@@ -1,4 +1,6 @@
-runtime_home: /Users/pasha/podline
+# Data (database, workspaces, cache) lives in ~/podline by default, or beside
+# this file when it is chosen with --config. To move it, set runtime_home in
+# config.local.yaml, e.g. runtime_home: ~/podcast-data
 paths:
   raw_root: /Volumes/Music/Podcast/Sex Drunks/02_recordings
   deliverables_root: /Volumes/Music/Podcast/Sex Drunks/04_deliverables

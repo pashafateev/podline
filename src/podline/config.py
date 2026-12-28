@@ -87,13 +87,16 @@ class AppConfig:
     )
 
 
+def _user_config_path() -> Path:
+    return Path.home() / ".config" / "podline" / "config.yaml"
+
+
 def default_config_path() -> Path:
-    user_config = Path.home() / ".config" / "podline" / "config.yaml"
-    if user_config.exists() or user_config.with_name("config.local.yaml").exists():
-        return user_config
-    legacy_config = Path.home() / "podline" / "config.yaml"
-    if legacy_config.is_file():
-        return legacy_config
+    """The config used without --config. Either file of a pair selects it."""
+    user_config = _user_config_path()
+    for candidate in (user_config, Path.home() / "podline" / "config.yaml"):
+        if candidate.is_file() or candidate.with_name("config.local.yaml").is_file():
+            return candidate
     return user_config
 
 
@@ -131,8 +134,14 @@ def _default_config_data(runtime_home: Path) -> Dict[str, Any]:
 
 
 def _read_config_data(config_path: Path) -> Dict[str, Any]:
-    with config_path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle)
+    try:
+        with config_path.open("r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+    except yaml.YAMLError as exc:
+        # YAML errors quote the source text, which may hold API keys.
+        mark = getattr(exc, "problem_mark", None)
+        where = f" (near line {mark.line + 1})" if mark else ""
+        raise ValueError(f"Config is not valid YAML: {config_path}{where}") from None
     if data is None:
         return {}
     if not isinstance(data, dict):
@@ -140,27 +149,55 @@ def _read_config_data(config_path: Path) -> Dict[str, Any]:
     return data
 
 
+def _default_runtime_home(config_path: Path, *, explicit: bool) -> Path:
+    """Where data lives when the config does not say.
+
+    An explicitly chosen config keeps its data beside itself rather than in
+    ~/podline, so a partial config for another account can never read or reset
+    the default account's database.
+    """
+    if explicit and config_path != _user_config_path().resolve():
+        return config_path.parent
+    return Path.home() / "podline"
+
+
+def _config_path_value(value: Any, base: Path) -> Path:
+    """Expand ~ and read relative paths from the config's own folder."""
+    return base / Path(str(value)).expanduser()
+
+
 def load_config(config_path: Optional[Path] = None) -> AppConfig:
     explicit = config_path is not None
-    config_path = (
-        config_path.expanduser().resolve() if explicit else default_config_path()
-    )
-    data = _read_config_data(config_path) if explicit or config_path.exists() else {}
+    if explicit:
+        config_path = config_path.expanduser().resolve()
+        if not config_path.is_file():
+            raise FileNotFoundError(f"Config file not found: {config_path}")
+    else:
+        config_path = default_config_path()
+    data = _read_config_data(config_path) if config_path.is_file() else {}
 
     local_config_path = config_path.with_name("config.local.yaml")
     if local_config_path.exists():
         data = _deep_merge(data, _read_config_data(local_config_path))
 
-    runtime_home = Path(data.get("runtime_home", Path.home() / "podline")).expanduser()
+    base = config_path.parent
+    configured_home = data.get("runtime_home")
+    runtime_home = (
+        _config_path_value(configured_home, base)
+        if configured_home
+        else _default_runtime_home(config_path, explicit=explicit)
+    )
     data = _deep_merge(_default_config_data(runtime_home), data)
 
     return AppConfig(
         runtime_home=runtime_home,
         paths=PathsConfig(
-            raw_root=Path(_require_nested(data, "paths", "raw_root")).expanduser(),
-            deliverables_root=Path(
-                _require_nested(data, "paths", "deliverables_root")
-            ).expanduser(),
+            raw_root=_config_path_value(
+                _require_nested(data, "paths", "raw_root"), base
+            ),
+            deliverables_root=_config_path_value(
+                _require_nested(data, "paths", "deliverables_root"), base
+            ),
         ),
         polling=PollingConfig(
             interval_seconds=int(_require_nested(data, "polling", "interval_seconds")),
@@ -257,12 +294,6 @@ def _validate_download_subdir(value: str) -> None:
         raise ValueError(
             f"cozytrack.download_subdir must not contain '..' segments: {value!r}"
         )
-
-
-def _require(data: Dict[str, Any], key: str) -> Any:
-    if key not in data:
-        raise ValueError(f"Missing required config key: {key}")
-    return data[key]
 
 
 def _require_nested(data: Dict[str, Any], section: str, key: str) -> Any:
