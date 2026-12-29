@@ -185,13 +185,15 @@ class WorkflowPodbeanClient:
 
 
 class WorkflowOpenAIClient:
+    expected_transcript = "Final cut transcript"
+
     def __init__(self) -> None:
         self.responses = self
 
     def parse(self, **kwargs):
         transcript_input = kwargs["input"][1]
         assert transcript_input["role"] == "user"
-        assert "Final cut transcript" in transcript_input["content"]
+        assert self.expected_transcript in transcript_input["content"]
         return SimpleNamespace(
             status="completed",
             incomplete_details=None,

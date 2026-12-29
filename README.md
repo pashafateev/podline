@@ -80,7 +80,7 @@ Quick path
 ```bash
 pod ct-list                  # find the recording
 pod next <cozytrack-id>      # ingest it, then prepare, apply offsets, render, build the Cubase workspace
-pod next @1 --master ep52    # after editing: finalize, refresh transcript, title/description, Podbean draft
+pod next @1 --master ep52    # after editing: finalize, title/description, Podbean draft
 pod status @1                # shows the next step and the command for it at any time
 ```
 
@@ -89,7 +89,7 @@ pod status @1                # shows the next step and the command for it at any
 - `--master` is accepted only while the session is waiting for the edited mix. `--master ep52` looks for `<paths.cubase_projects_root>/ep52/Mixdown/ep52.<ext>` when that optional key is set, then the session workspace and `04_deliverables/masters/`.
 - When a step fails, `pod next` stops, prints the error and the manual command for the session's current state. It adds no recovery of its own; an interrupted render still needs `pod auphonic-sync --session <uid>`.
 - Given a Cozytrack session id instead of a tracked session, `pod next` ingests it first with the `pod ct-ingest` defaults. If ingest needs a decision (for example more than four active tracks), it stops and points at `pod ct-ingest <id> --list-tracks`. An already tracked recording is resumed by `@1`, its session uid, or its Cozytrack id; once it has an Auphonic production it is never re-ingested.
-- If a title and description are already saved but the transcript was not refreshed from the final master, `pod next` stops and offers both commands rather than discarding them.
+- `pod next` does not refresh the transcript from the final master, because that costs as many Auphonic credits as a full render. The title, description, and draft use the current transcript, normally the pre-edit one, so its text and timings can differ from the edited audio. To refresh it anyway, run `pod finalize @1 --master ep52` and `pod transcript-refresh @1`, then `pod next @1`.
 - The flow ends at an unpublished Podbean draft. Every command in the manual workflow below keeps working.
 
 Current workflow (manual steps)
@@ -168,7 +168,6 @@ After repairing and mixing the stems in Cubase, rejoin the normal flow:
 
 ```bash
 pod finalize @1 --master <export>
-pod transcript-refresh @1
 pod episode-meta @1
 pod podbean-draft @1
 ```
@@ -182,12 +181,13 @@ Notes:
 - `--master ep16` resolves against the session workspace first, then `04_deliverables/masters/` when the drive is mounted. Full paths and bare filenames also work.
 - Finalize uploads the edited master to S3 as the session's `final_master` artifact.
 
-5. Refresh the transcript from the edited final master
+5. Optional: refresh the transcript from the edited final master
 ```bash
 pod transcript-refresh @1
 ```
 
 Notes:
+- This costs as many Auphonic credits as a full render, so `pod next` skips it. Without it, later steps use the pre-edit transcript.
 - This creates a single-track Auphonic production reading the final master from S3, downloads the new WebVTT file, and stores it as the session's current transcript artifact (the previous object stays in the bucket as history).
 - If polling or downloading is interrupted after Auphonic starts, re-running the command resumes the stored refresh production instead of creating a duplicate.
 - A successful refresh invalidates previously generated episode metadata, so run `pod episode-meta @1` again before creating the Podbean draft.

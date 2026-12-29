@@ -9,7 +9,7 @@ from typing import Optional, Sequence, Tuple
 
 from podline.db import connect
 from podline.models import ArtifactKind, SessionRecord, SessionStatus
-from podline.repository import get_episode, get_media_artifact, list_media_artifacts
+from podline.repository import get_episode, list_media_artifacts
 
 @dataclass(frozen=True)
 class NextStep:
@@ -125,39 +125,9 @@ def _post_edit_step(db_file: str, session: SessionRecord) -> NextStep:
             ("status", uid),
         )
 
-    transcript = get_media_artifact(db_file, uid, kind=ArtifactKind.TRANSCRIPT.value)
-    refreshed = (
-        not session.transcript_refresh_production_id
-        and transcript is not None
-        and bool(transcript.source_id)
-        and transcript.source_id != session.auphonic_production_id
-    )
-    has_metadata = episode is not None and bool(episode.title and episode.description)
-    if not refreshed and has_metadata and not session.transcript_refresh_production_id:
-        # A refresh deletes the saved title and description. They were made by
-        # hand or by an earlier run, so never discard them unprompted.
-        return NextStep(
-            "blocked",
-            "A title and description are already saved, but the transcript was "
-            "not refreshed from the final master.",
-            (),
-            (
-                (
-                    "Refresh the transcript (discards the saved title and description)",
-                    ("transcript-refresh", uid),
-                ),
-                (
-                    "Keep them and create the draft with the current transcript",
-                    ("podbean-draft", uid),
-                ),
-            ),
-        )
-    if not refreshed:
-        return NextStep(
-            "refresh",
-            "Refresh the transcript from the final master.",
-            ("transcript-refresh", uid),
-        )
+    # Refreshing the transcript from the final master is left out on purpose: it
+    # costs as many Auphonic credits as a full render. `pod transcript-refresh`
+    # still does it by hand. Restoring this step is tracked in #59.
     if episode is None or not episode.title or not episode.description:
         return NextStep(
             "metadata",

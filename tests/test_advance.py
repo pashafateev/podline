@@ -14,6 +14,12 @@ from test_workflow_s3 import (
 )
 
 
+class PreEditOpenAIClient(WorkflowOpenAIClient):
+    """Accepts only the pre-edit transcript: `pod next` never refreshes it."""
+
+    expected_transcript = "Original transcript"
+
+
 class RecordingAuphonicClient(WorkflowAuphonicClient):
     def __init__(self) -> None:
         super().__init__()
@@ -209,7 +215,7 @@ def test_master_runs_through_to_draft(edited):
         flow,
         master_path=export,
         podbean_client=podbean,
-        openai_client=WorkflowOpenAIClient(),
+        openai_client=PreEditOpenAIClient(),
         on_step=lambda step: seen.append(step.action),
     )
 
@@ -218,11 +224,11 @@ def test_master_runs_through_to_draft(edited):
     assert result.step.action == "done"
     assert "https://podbean.test/pb-flow" in result.step.reason
     assert podbean.drafts == 1
-    assert len(client.single_created) == 1
-    assert seen == ["await_master", "refresh", "metadata", "draft"]
+    assert client.single_created == []
+    assert seen == ["await_master", "metadata", "draft"]
 
 
-def test_resume_after_metadata_failure_does_not_repeat_refresh(edited, monkeypatch):
+def test_resume_after_metadata_failure_creates_one_draft(edited, monkeypatch):
     flow, export, podbean = edited
     client = flow[3]
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -235,12 +241,12 @@ def test_resume_after_metadata_failure_does_not_repeat_refresh(edited, monkeypat
     assert failed.session.status == "ready_for_draft"
 
     result = _advance(
-        flow, podbean_client=podbean, openai_client=WorkflowOpenAIClient()
+        flow, podbean_client=podbean, openai_client=PreEditOpenAIClient()
     )
 
     assert result.error is None
     assert result.session.status == "draft_created"
-    assert len(client.single_created) == 1
+    assert client.single_created == []
     assert podbean.drafts == 1
 
 
@@ -250,10 +256,10 @@ def test_done_session_submits_nothing(edited):
         flow,
         master_path=export,
         podbean_client=podbean,
-        openai_client=WorkflowOpenAIClient(),
+        openai_client=PreEditOpenAIClient(),
     )
 
-    result = _advance(flow, podbean_client=podbean, openai_client=WorkflowOpenAIClient())
+    result = _advance(flow, podbean_client=podbean, openai_client=PreEditOpenAIClient())
 
     assert result.error is None
     assert result.step.action == "done"
@@ -333,7 +339,7 @@ def test_explicit_preview_after_editing_runs_nothing(edited):
         preview=True,
         preview_again=True,
         podbean_client=podbean,
-        openai_client=WorkflowOpenAIClient(),
+        openai_client=PreEditOpenAIClient(),
     )
 
     assert result.error == "--preview only applies before the Auphonic render."
@@ -352,7 +358,7 @@ def test_explicit_preview_with_master_runs_nothing(edited):
         preview_again=True,
         master_path=export,
         podbean_client=podbean,
-        openai_client=WorkflowOpenAIClient(),
+        openai_client=PreEditOpenAIClient(),
     )
 
     assert result.error == "--preview only applies before the Auphonic render."
@@ -369,7 +375,7 @@ def test_configured_preview_default_does_not_block_post_edit_steps(edited):
         preview=True,
         master_path=export,
         podbean_client=podbean,
-        openai_client=WorkflowOpenAIClient(),
+        openai_client=PreEditOpenAIClient(),
     )
 
     assert result.error is None
