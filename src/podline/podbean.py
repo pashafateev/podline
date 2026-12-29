@@ -265,6 +265,8 @@ def create_podbean_draft(
     updated_episode = _persist_podbean_draft(
         db_file,
         session_uid=session.session_uid,
+        title=episode.title,
+        description=episode.description,
         episode_number=next_episode_number,
         podbean_post_id=post_id,
         draft_url=draft_url,
@@ -321,6 +323,8 @@ def _persist_podbean_draft(
     db_file: str,
     *,
     session_uid: str,
+    title: str,
+    description: str,
     episode_number: int,
     podbean_post_id: str,
     draft_url: str,
@@ -328,13 +332,28 @@ def _persist_podbean_draft(
     from podline.db import connect
 
     with connect(db_file) as connection:
+        # A transcript refresh finishing during the Podbean request deletes the
+        # episode row, so recreate it rather than lose the new draft's id.
         connection.execute(
             """
-            UPDATE episodes
-            SET episode_number = ?, podbean_post_id = ?, draft_url = ?
-            WHERE session_uid = ?
+            INSERT INTO episodes (
+                session_uid, title, description,
+                episode_number, podbean_post_id, draft_url
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_uid) DO UPDATE SET
+                episode_number = excluded.episode_number,
+                podbean_post_id = excluded.podbean_post_id,
+                draft_url = excluded.draft_url
             """,
-            (episode_number, podbean_post_id, draft_url, session_uid),
+            (
+                session_uid,
+                title,
+                description,
+                episode_number,
+                podbean_post_id,
+                draft_url,
+            ),
         )
         connection.commit()
 
