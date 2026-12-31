@@ -15,7 +15,6 @@ from podline.auphonic import (
     offset_session_auphonic_production,
     prepare_session_with_auphonic,
     preview_prepared_session_with_auphonic,
-    refresh_transcript_with_auphonic,
     start_prepared_session_with_auphonic,
 )
 from podline.config import AppConfig
@@ -36,7 +35,7 @@ _STEP_ERRORS = (
 # Actions `advance` carries out unprompted; everything else is a stop.
 # `await_master` runs only when the caller supplies the edited mix.
 RUNNABLE_ACTIONS = frozenset(
-    {"prepare", "pre_render", "render", "refresh", "metadata", "draft"}
+    {"prepare", "pre_render", "render", "metadata", "draft"}
 )
 PREVIEW_NOT_APPLICABLE = "--preview only applies before the Auphonic render."
 _PREVIEWABLE_ACTIONS = frozenset({"prepare", "pre_render", "render"})
@@ -118,10 +117,6 @@ def advance(
             if finalizing:
                 finalize_session(master_path=master_path, **post_edit)
                 master_path = None
-            elif step.action == "refresh":
-                refresh_transcript_with_auphonic(
-                    client=auphonic_client, logger=logger, **post_edit
-                )
             elif step.action == "metadata":
                 generate_episode_metadata(client=openai_client, **post_edit)
             elif step.action == "draft":

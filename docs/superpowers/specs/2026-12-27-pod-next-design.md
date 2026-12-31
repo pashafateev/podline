@@ -18,7 +18,7 @@ then stops and prints what to do.
 | `pod next @1` | prepare the Auphonic production, apply offsets, start the render, wait, build the workspace | Cubase workspace path |
 | `pod next @1 --preview` | prepare, apply offsets, open the Auphonic edit page | preview, before any paid processing |
 | `pod next @1` (after a preview stop) | start the render, wait, build the workspace | Cubase workspace path |
-| `pod next @1 --master ep52` | finalize, refresh transcript, generate title and description, create the Podbean draft | unpublished draft, with its review link |
+| `pod next @1 --master ep52` | finalize, generate title and description, create the Podbean draft | unpublished draft, with its review link |
 
 Rules:
 
@@ -31,6 +31,9 @@ Rules:
   explicit `--preview` always stops at the edit page and never starts paid
   processing; past the render stage, or together with `--master`, it is
   refused and nothing runs. *(Changed after review of PR #65.)*
+- The transcript is not refreshed from the final master: it costs as many
+  Auphonic credits as a full render. `pod transcript-refresh` stays as a manual
+  command. *(Changed 2026-12-28; restoring it is tracked in #59.)*
 - `--master` is accepted only when the session is waiting for the edited mix.
 - When a step fails, `pod next` stops, prints the error, and prints the existing
   manual command for that step. It adds no recovery behaviour of its own.

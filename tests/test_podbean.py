@@ -10,6 +10,7 @@ from podline.podbean import (
     _next_episode_number,
 )
 from podline.repository import (
+    complete_transcript_refresh,
     get_episode,
     get_session,
     upsert_episode_metadata,
@@ -126,6 +127,60 @@ def test_create_podbean_draft_materializes_artifacts_and_updates_session(
     saved = get_episode(runtime_paths.db_file, session.session_uid)
     assert saved is not None
     assert saved.episode_number == 16
+
+
+def test_draft_is_saved_when_a_refresh_finishes_during_the_podbean_request(
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    tmp_path: Path,
+) -> None:
+    """The refresh deletes the metadata row before the draft id is saved."""
+    config = app_config_factory(tmp_path, podbean_enabled=True)
+    runtime_paths = runtime_factory(config)
+    db_file = runtime_paths.db_file
+    session = session_factory(
+        db_file,
+        session_uid="session-podbean-race",
+        status="ready_for_draft",
+        transcript_refresh_production_id="prod-refresh",
+    )
+    for kind, name in (("final_master", "final.mp3"), ("transcript", "transcript.vtt")):
+        path = tmp_path / name
+        path.write_bytes(b"content")
+        artifact_registrar(
+            db_file, runtime_paths, session_uid=session.session_uid, kind=kind, path=path
+        )
+    upsert_episode_metadata(
+        db_file, session_uid=session.session_uid, title="Title", description="Words"
+    )
+
+    class RefreshFinishesDuringRequest(FakePodbeanClient):
+        def create_draft_episode(self, access_token: str, **kwargs):
+            complete_transcript_refresh(
+                db_file,
+                session_uid=session.session_uid,
+                production_id="prod-refresh",
+                timestamp="2026-12-29T00:00:00+00:00",
+            )
+            assert get_episode(db_file, session.session_uid) is None
+            return super().create_draft_episode(access_token, **kwargs)
+
+    create_podbean_draft(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=db_file,
+        session=session,
+        client=RefreshFinishesDuringRequest(),
+    )
+
+    saved = get_episode(db_file, session.session_uid)
+    assert saved is not None
+    assert (saved.title, saved.description) == ("Title", "Words")
+    assert (saved.episode_number, saved.podbean_post_id) == (16, "pb-123")
+    assert saved.draft_url == "https://podbean.test/draft/pb-123"
+    assert get_session(db_file, session.session_uid).status == "draft_created"
 
 
 def test_create_podbean_draft_requires_final_master_artifact(

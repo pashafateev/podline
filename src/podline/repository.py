@@ -447,7 +447,6 @@ def complete_transcript_refresh(
     db_file: str,
     *,
     session_uid: str,
-    status: str,
     production_id: str,
     timestamp: str,
 ) -> None:
@@ -467,9 +466,25 @@ def complete_transcript_refresh(
             raise RuntimeError(
                 f"Could not complete transcript refresh for {session_uid}"
             )
+        # A draft may have been created while the refresh was running. Its record
+        # holds the only saved Podbean id and URL, so never delete that.
         connection.execute(
-            "DELETE FROM episodes WHERE session_uid = ?",
+            """
+            DELETE FROM episodes
+            WHERE session_uid = ? AND COALESCE(podbean_post_id, '') = ''
+            """,
             (session_uid,),
+        )
+        draft_kept = connection.execute(
+            "SELECT 1 FROM episodes WHERE session_uid = ?", (session_uid,)
+        ).fetchone()
+        status = connection.execute(
+            "SELECT status FROM sessions WHERE session_uid = ?", (session_uid,)
+        ).fetchone()["status"]
+        outcome = (
+            "existing Podbean draft kept"
+            if draft_kept
+            else "episode metadata invalidated"
         )
         connection.execute(
             """
@@ -481,7 +496,7 @@ def complete_transcript_refresh(
                 status,
                 status,
                 timestamp,
-                f"refreshed transcript from final master using Auphonic production {production_id}; episode metadata invalidated",
+                f"refreshed transcript from final master using Auphonic production {production_id}; {outcome}",
             ),
         )
         connection.commit()

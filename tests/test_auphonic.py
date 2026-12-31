@@ -34,6 +34,7 @@ from podline.auphonic import (
     start_prepared_session_with_auphonic,
 )
 from podline.cozytrack.client import CozytrackSession, CozytrackTrack
+from podline.db import connect
 from podline.repository import (
     get_episode,
     get_media_artifact,
@@ -2386,6 +2387,61 @@ def test_refresh_transcript_replaces_transcript_artifact(
     assert client.started == ["prod-refresh"]
     assert get_episode(runtime_paths.db_file, session.session_uid) is None
     assert updated.transcript_refresh_production_id is None
+
+
+@pytest.mark.parametrize("status_saved", [True, False])
+def test_refresh_finishing_after_draft_creation_keeps_the_draft_record(
+    moto_s3,
+    app_config_factory,
+    runtime_factory,
+    session_factory,
+    artifact_registrar,
+    tmp_path,
+    status_saved,
+) -> None:
+    """`pod next` can create the draft while a manual refresh is running. The
+    draft id is saved just before the status, so both orders must be safe."""
+    config = app_config_factory(tmp_path)
+    runtime_paths = runtime_factory(config)
+    db_file = runtime_paths.db_file
+    session = _ready_for_draft_session(
+        tmp_path, runtime_paths, session_factory, artifact_registrar
+    )
+    upsert_episode_metadata(
+        db_file, session_uid=session.session_uid, title="T", description="D"
+    )
+    expected_status = "draft_created" if status_saved else "ready_for_draft"
+
+    class DraftCreatedWhileWaiting(FakeTranscriptRefreshClient):
+        def wait_for_production(self, production_id: str) -> AuphonicProduction:
+            with connect(db_file) as connection:
+                connection.execute(
+                    "UPDATE episodes SET podbean_post_id = 'pb-1', draft_url = 'https://podbean.test/pb-1'"
+                )
+                connection.execute("UPDATE sessions SET status = ?", (expected_status,))
+                connection.commit()
+            return super().wait_for_production(production_id)
+
+    updated = refresh_transcript_with_auphonic(
+        config=config,
+        runtime_paths=runtime_paths,
+        db_file=db_file,
+        session=session,
+        client=DraftCreatedWhileWaiting(),
+    )
+
+    episode = get_episode(db_file, session.session_uid)
+    assert episode is not None
+    assert (episode.title, episode.podbean_post_id) == ("T", "pb-1")
+    assert episode.draft_url == "https://podbean.test/pb-1"
+    assert updated.status == expected_status
+    assert updated.transcript_refresh_production_id is None
+    with connect(db_file) as connection:
+        event = connection.execute(
+            "SELECT from_state, to_state, detail FROM events ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert (event["from_state"], event["to_state"]) == (expected_status,) * 2
+    assert "existing Podbean draft kept" in event["detail"]
 
 
 def test_refresh_transcript_requires_final_master_artifact(

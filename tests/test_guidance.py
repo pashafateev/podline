@@ -57,47 +57,19 @@ def test_failed_session_reason_includes_failure(paths, session_factory):
     assert "upstream exploded" in step.reason
 
 
-def test_ready_for_draft_with_pre_edit_transcript_needs_refresh(
-    paths, session_factory, artifact_registrar, tmp_path
+@pytest.mark.parametrize("in_flight", [None, "prod-refresh"])
+@pytest.mark.parametrize("transcript_source", ["prod-1", "prod-old-refresh"])
+def test_ready_for_draft_without_metadata_needs_metadata(
+    paths, session_factory, artifact_registrar, tmp_path, transcript_source, in_flight
 ):
-    session = session_factory(
-        paths.db_file, status="ready_for_draft", auphonic_production_id="prod-1"
-    )
-    _transcript(artifact_registrar, paths, tmp_path, session, "prod-1")
-
-    step = next_step(paths.db_file, session)
-
-    assert step.action == "refresh"
-    assert step.manual == ("transcript-refresh", session.session_uid)
-
-
-def test_ready_for_draft_without_transcript_needs_refresh(paths, session_factory):
-    session = session_factory(paths.db_file, status="ready_for_draft")
-
-    assert next_step(paths.db_file, session).action == "refresh"
-
-
-def test_ready_for_draft_with_refresh_in_flight_needs_refresh(
-    paths, session_factory, artifact_registrar, tmp_path
-):
+    """The paid transcript refresh is never suggested, whatever its state."""
     session = session_factory(
         paths.db_file,
         status="ready_for_draft",
         auphonic_production_id="prod-1",
-        transcript_refresh_production_id="prod-refresh",
+        transcript_refresh_production_id=in_flight,
     )
-    _transcript(artifact_registrar, paths, tmp_path, session, "prod-old-refresh")
-
-    assert next_step(paths.db_file, session).action == "refresh"
-
-
-def test_ready_for_draft_refreshed_without_metadata_needs_metadata(
-    paths, session_factory, artifact_registrar, tmp_path
-):
-    session = session_factory(
-        paths.db_file, status="ready_for_draft", auphonic_production_id="prod-1"
-    )
-    _transcript(artifact_registrar, paths, tmp_path, session, "prod-refresh")
+    _transcript(artifact_registrar, paths, tmp_path, session, transcript_source)
 
     step = next_step(paths.db_file, session)
 
@@ -253,11 +225,9 @@ def test_fresh_prepare_after_reset_needs_offsets_again(
     assert step.manual == ("auphonic-offset", session.session_uid, "--apply")
 
 
-def test_existing_metadata_is_not_discarded_by_an_automatic_refresh(
+def test_existing_metadata_with_pre_edit_transcript_goes_to_draft(
     paths, session_factory, artifact_registrar, tmp_path
 ):
-    """Refreshing the transcript deletes the saved title and description, so
-    with metadata already present the operator must choose."""
     session = session_factory(
         paths.db_file, status="ready_for_draft", auphonic_production_id="prod-1"
     )
@@ -266,34 +236,4 @@ def test_existing_metadata_is_not_discarded_by_an_automatic_refresh(
         paths.db_file, session_uid=session.session_uid, title="Mine", description="Kept"
     )
 
-    step = next_step(paths.db_file, session)
-
-    assert step.action == "blocked"
-    assert step.manual == ()
-    assert dict(step.choices) == {
-        "Refresh the transcript (discards the saved title and description)": (
-            "transcript-refresh",
-            session.session_uid,
-        ),
-        "Keep them and create the draft with the current transcript": (
-            "podbean-draft",
-            session.session_uid,
-        ),
-    }
-
-
-def test_refresh_in_flight_resumes_even_with_metadata(
-    paths, session_factory, artifact_registrar, tmp_path
-):
-    session = session_factory(
-        paths.db_file,
-        status="ready_for_draft",
-        auphonic_production_id="prod-1",
-        transcript_refresh_production_id="prod-refresh",
-    )
-    _transcript(artifact_registrar, paths, tmp_path, session, "prod-1")
-    upsert_episode_metadata(
-        paths.db_file, session_uid=session.session_uid, title="T", description="D"
-    )
-
-    assert next_step(paths.db_file, session).action == "refresh"
+    assert next_step(paths.db_file, session).action == "draft"

@@ -810,7 +810,6 @@ def refresh_transcript_with_auphonic(
     complete_transcript_refresh(
         db_file,
         session_uid=session.session_uid,
-        status=session.status,
         production_id=production_id,
         timestamp=datetime.now(timezone.utc).isoformat(),
     )
